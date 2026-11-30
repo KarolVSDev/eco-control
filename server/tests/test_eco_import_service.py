@@ -1,7 +1,8 @@
 import io
 
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -134,17 +135,48 @@ def create_service(
         user=user,
     )
 
+    resolved_obu_map = obu_map or {
+        "NW1": "GLZ",
+    }
+    resolved_owner_map = owner_map or {
+        "owner.test": "BOM",
+    }
+
+    for records in (existing or {}).values():
+        for record in records:
+            if not hasattr(record, "au"):
+                obu = getattr(record, "obu", None)
+                record.au = (
+                    resolved_obu_map.get(obu.upper())
+                    if obu
+                    else None
+                )
+
+            if not hasattr(record, "group_name"):
+                owner = getattr(record, "owner", None)
+                record.group_name = (
+                    resolved_owner_map.get(owner.casefold())
+                    if owner
+                    else None
+                )
+
+            if not hasattr(record, "month"):
+                register_date = getattr(
+                    record,
+                    "az_eco_register_date",
+                    None,
+                )
+                record.month = (
+                    EcoImportService.INTERNAL_MONTHS[
+                        register_date.month - 1
+                    ]
+                    if register_date
+                    else None
+                )
 
     service._settings_maps = lambda: (
-        obu_map
-        or {
-            "NW1": "GLZ",
-        },
-
-        owner_map
-        or {
-            "owner.test": "BOM",
-        },
+        resolved_obu_map,
+        resolved_owner_map,
     )
 
 
@@ -152,6 +184,24 @@ def create_service(
         lambda eco_codes:
             existing
             or {}
+    )
+
+    service._existing_rows_by_item = (
+        lambda source_items: {
+            record.item: record
+            for records in (existing or {}).values()
+            for record in records
+            if getattr(record, "item", None) in source_items
+        }
+    )
+
+    service._locked_existing_rows_by_item = (
+        lambda source_items: {
+            record.item: record
+            for records in (existing or {}).values()
+            for record in records
+            if getattr(record, "item", None) in source_items
+        }
     )
 
 
@@ -657,7 +707,8 @@ def test_import_file_persists_only_new_rows_and_commits_once():
 
     assert result["imported_rows"] == 1
     assert result["duplicate_rows"] == 1
-    assert result["imported"][0]["item"] == 10
+    assert result["imported"][0]["item"] == 2
+    assert persisted[0].item == 2
     assert len(persisted) == 1
     assert persisted[0].product == "BBB"
     assert persisted[0].position == 20
@@ -665,6 +716,504 @@ def test_import_file_persists_only_new_rows_and_commits_once():
     assert histories
     assert commits == [True]
     assert rollbacks == []
+
+
+def test_import_file_updates_existing_eco_and_commits_once():
+    baseline = create_service().preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    existing_data = dict(baseline["rows"][0]["data"])
+    existing_data["product"] = "OLD-PRODUCT"
+
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+
+    service = create_service(
+        existing={"ECO-001": [existing_record]}
+    )
+
+    persisted = []
+    histories = []
+    commits = []
+    rollbacks = []
+
+    service.db = SimpleNamespace(
+        add=persisted.append,
+        flush=lambda: None,
+        commit=lambda: commits.append(True),
+        rollback=lambda: rollbacks.append(True),
+    )
+    service.history.add = histories.append
+    service.ecos.next_position = lambda: 20
+    service._existing_rows_by_item = (
+        lambda items: {1: existing_record}
+    )
+
+    result = service.import_file(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    assert result["updated_rows"] == 1
+    assert result["imported_rows"] == 0
+    assert existing_record.product == "AAA"
+    assert existing_record.id == "existing-id"
+    assert existing_record.item == 1
+    assert persisted == []
+    assert commits == [True]
+    assert rollbacks == []
+
+    assert any(
+        record.action == "updated"
+        and record.field_key == "product"
+        and record.old_value == "OLD-PRODUCT"
+        and record.new_value == "AAA"
+        for record in histories
+    )
+
+
+def test_import_file_selectively_updates_date_boolean_and_text_with_history():
+    original_row = {
+        "item": 101,
+        "product": "TITLE ORIGINAL",
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        "change_bom": "YES",
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-SELECTIVE-UPDATE",
+        "change_reason": "Motivo original",
+        "hq_eco_release_date": date(2026, 1, 2),
+        "az_eco_register_date": date(2026, 1, 5),
+    }
+    baseline = create_service().preview(
+        create_workbook(rows=[original_row]),
+        "controle.xlsx",
+    )
+    existing_record = SimpleNamespace(
+        **baseline["rows"][0]["data"],
+        id="existing-id",
+        item=101,
+    )
+    updated_row = {
+        **original_row,
+        "product": "TITLE ATUALIZADO",
+        "change_reason": "Motivo atualizado",
+        "change_bom": "no",
+        "hq_eco_release_date": date(2026, 2, 3),
+    }
+    service = create_service(
+        existing={"ECO-SELECTIVE-UPDATE": [existing_record]}
+    )
+    histories = []
+    commits = []
+    service.db = SimpleNamespace(
+        add=lambda record: None,
+        flush=lambda: None,
+        commit=lambda: commits.append(True),
+        rollback=lambda: None,
+    )
+    service.history.add = histories.append
+
+    preview = service.preview(
+        create_workbook(rows=[updated_row]),
+        "controle.xlsx",
+    )
+    assert preview["rows"][0]["action"] == "UPDATE"
+    assert preview["update_rows"] == 1
+
+    result = service.import_file(
+        create_workbook(rows=[updated_row]),
+        "controle.xlsx",
+    )
+
+    assert result["updated_rows"] == 1
+    assert set(result["updated"][0]["changed_fields"]) == {
+        "product",
+        "change_reason",
+        "change_bom",
+        "hq_eco_release_date",
+    }
+    assert existing_record.product == "TITLE ATUALIZADO"
+    assert existing_record.change_reason == "Motivo atualizado"
+    assert existing_record.change_bom == "NO"
+    assert existing_record.hq_eco_release_date == date(2026, 2, 3)
+    assert existing_record.status == "WORKING"
+    assert existing_record.eco == "ECO-SELECTIVE-UPDATE"
+    assert commits == [True]
+
+    history_by_field = {
+        event.field_key: event
+        for event in histories
+        if event.action == "updated"
+    }
+    assert set(history_by_field) == {
+        "product",
+        "change_reason",
+        "change_bom",
+        "hq_eco_release_date",
+    }
+    assert history_by_field["hq_eco_release_date"].old_value == "2026-01-02"
+    assert history_by_field["hq_eco_release_date"].new_value == "2026-02-03"
+    assert history_by_field["change_bom"].old_value == "YES"
+    assert history_by_field["change_bom"].new_value == "NO"
+
+    second_preview = service.preview(
+        create_workbook(rows=[updated_row]),
+        "controle.xlsx",
+    )
+    assert second_preview["rows"][0]["action"] == "DUPLICATE"
+    assert second_preview["update_rows"] == 0
+
+
+def test_invalid_date_blocks_update_and_preserves_existing_fields():
+    original_row = {
+        "item": 102,
+        "product": "TITLE ORIGINAL",
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        "change_bom": "YES",
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-INVALID-DATE",
+        "change_reason": "Motivo original",
+        "hq_eco_release_date": date(2026, 1, 2),
+        "az_eco_register_date": date(2026, 1, 5),
+    }
+    baseline = create_service().preview(
+        create_workbook(rows=[original_row]),
+        "controle.xlsx",
+    )
+    existing_record = SimpleNamespace(
+        **baseline["rows"][0]["data"],
+        id="existing-id",
+        item=102,
+    )
+    invalid_row = {
+        **original_row,
+        "product": "TITULO QUE NAO DEVE SER SALVO",
+        "hq_eco_release_date": "data inválida",
+    }
+    service = create_service(
+        existing={"ECO-INVALID-DATE": [existing_record]}
+    )
+    histories = []
+    commits = []
+    service.db = SimpleNamespace(
+        add=lambda record: None,
+        flush=lambda: None,
+        commit=lambda: commits.append(True),
+        rollback=lambda: None,
+    )
+    service.history.add = histories.append
+
+    preview = service.preview(
+        create_workbook(rows=[invalid_row]),
+        "controle.xlsx",
+    )
+    assert preview["can_import"] is False
+    assert preview["error_rows"] == 1
+    assert any("HQ ECO RELEASE DATE" in error for error in preview["rows"][0]["errors"])
+
+    with pytest.raises(HTTPException) as error:
+        service.import_file(
+            create_workbook(rows=[invalid_row]),
+            "controle.xlsx",
+        )
+
+    assert error.value.status_code == 422
+    assert existing_record.product == "TITLE ORIGINAL"
+    assert existing_record.hq_eco_release_date == date(2026, 1, 2)
+    assert histories == []
+    assert commits == []
+
+
+@pytest.mark.parametrize(
+    "field",
+    sorted(EcoImportService.YES_NO_FIELDS),
+)
+@pytest.mark.parametrize(
+    ("source_value", "expected"),
+    [
+        ("yes", "YES"),
+        ("Sim", "YES"),
+        ("TRUE", "YES"),
+        (True, "YES"),
+        ("1", "YES"),
+        ("no", "NO"),
+        ("Não", "NO"),
+        ("FALSE", "NO"),
+        (False, "NO"),
+        ("0", "NO"),
+    ],
+)
+def test_preview_normalizes_supported_boolean_fields(field, source_value, expected):
+    row = {
+        "item": 103,
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        field: source_value,
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-BOOLEAN-NORMALIZATION",
+    }
+
+    result = create_service().preview(
+        create_workbook(rows=[row]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert result["rows"][0]["data"][field] == expected
+
+
+@pytest.mark.parametrize("field", sorted(EcoImportService.YES_NO_FIELDS))
+def test_preview_rejects_unsupported_boolean_value(field):
+    row = {
+        "item": 104,
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        field: "MAYBE",
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-INVALID-BOOLEAN",
+    }
+
+    result = create_service().preview(
+        create_workbook(rows=[row]),
+        "controle.xlsx",
+    )
+
+    assert result["can_import"] is False
+    assert result["error_rows"] == 1
+
+
+def test_import_file_creates_and_updates_in_same_transaction():
+    existing_row = {
+        "item": 1,
+        "product": "AAA",
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        "change_bom": "YES",
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-IMPORT",
+        "change_reason": "Teste",
+        "hq_eco_release_date": date(2026, 1, 2),
+        "az_eco_register_date": date(2026, 1, 5),
+    }
+
+    baseline = create_service().preview(
+        create_workbook(rows=[existing_row]),
+        "controle.xlsx",
+    )
+
+    existing_data = dict(baseline["rows"][0]["data"])
+    existing_data["product"] = "OLD-PRODUCT"
+
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+
+    new_row = {
+        **existing_row,
+        "item": 2,
+        "product": "BBB",
+    }
+
+    service = create_service(
+        existing={"ECO-IMPORT": [existing_record]}
+    )
+
+    events = []
+    persisted = []
+    histories = []
+    commits = []
+    rollbacks = []
+
+    def add_persisted(record):
+        events.append("add")
+        persisted.append(record)
+
+    service.db = SimpleNamespace(
+        add=add_persisted,
+        flush=lambda: None,
+        commit=lambda: commits.append(True),
+        rollback=lambda: rollbacks.append(True),
+    )
+
+    service.history.add = histories.append
+    service.ecos.next_position = lambda: 20
+    service._existing_rows_by_item = (
+        lambda items: {
+            1: existing_record
+        } if 1 in items else {}
+    )
+    locked_lookup = service._locked_existing_rows_by_item
+
+    def track_locked_lookup(items):
+        events.append("validate")
+        return locked_lookup(items)
+
+    service._locked_existing_rows_by_item = track_locked_lookup
+
+    result = service.import_file(
+        create_workbook(rows=[existing_row, new_row]),
+        "controle.xlsx",
+    )
+
+    assert result["imported_rows"] == 1
+    assert result["updated_rows"] == 1
+
+    assert len(persisted) == 1
+    assert persisted[0].item == 2
+    assert persisted[0].product == "BBB"
+    assert persisted[0].position == 20
+
+    assert existing_record.product == "AAA"
+    assert existing_record.item == 1
+    assert existing_record.id == "existing-id"
+
+    assert commits == [True]
+    assert rollbacks == []
+    assert events.index("validate") < events.index("add")
+
+    assert any(
+        record.action == "created"
+        for record in histories
+    )
+    assert any(
+        record.action == "updated"
+        and record.field_key == "product"
+        for record in histories
+    )
+
+
+def test_import_file_rolls_back_when_update_commit_fails():
+    baseline = create_service().preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    existing_data = dict(baseline["rows"][0]["data"])
+    existing_data["product"] = "OLD-PRODUCT"
+
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+
+    service = create_service(
+        existing={"ECO-001": [existing_record]}
+    )
+
+    commits = []
+    rollbacks = []
+    histories = []
+
+    def fail_commit():
+        commits.append(True)
+        raise RuntimeError("commit failed")
+
+    service.db = SimpleNamespace(
+        add=lambda obj: None,
+        flush=lambda: None,
+        commit=fail_commit,
+        rollback=lambda: rollbacks.append(True),
+    )
+
+    service.history.add = histories.append
+
+    service._existing_rows_by_item = (
+        lambda items: {1: existing_record}
+    )
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        service.import_file(
+            create_workbook(),
+            "controle.xlsx",
+        )
+
+    assert commits == [True]
+    assert rollbacks == [True]
+
+    assert any(
+        record.action == "updated"
+        and record.field_key == "product"
+        for record in histories
+    )
+
+
+def test_import_file_handles_integrity_errors():
+    from sqlalchemy.exc import IntegrityError
+
+    class DatabaseError(Exception):
+        def __init__(self, sqlstate):
+            self.sqlstate = sqlstate
+
+    for sqlstate, expected_status in [
+        ("23505", 409),
+        ("23503", None),
+    ]:
+        service = create_service()
+
+        workbook = create_workbook()
+
+        service._validate_import_items_before_write = (
+            lambda new_rows, update_rows: {}
+        )
+
+        service.db = SimpleNamespace(
+            add=Mock(),
+            flush=Mock(),
+            commit=Mock(
+                side_effect=IntegrityError(
+                    statement="INSERT INTO ecos ...",
+                    params={},
+                    orig=DatabaseError(sqlstate),
+                )
+            ),
+            rollback=Mock(),
+        )
+        service.ecos.next_position = lambda: 20
+        service.history.add = Mock()
+
+        if expected_status == 409:
+            with pytest.raises(HTTPException) as exc:
+                service.import_file(
+                    workbook,
+                    "controle.xlsx",
+                )
+
+            assert exc.value.status_code == 409
+
+        else:
+            with pytest.raises(IntegrityError):
+                service.import_file(
+                    workbook,
+                    "controle.xlsx",
+                )
+
+        service.db.rollback.assert_called_once()
+        service.db.commit.assert_called_once()
 
 
 def test_import_file_rolls_back_when_persistence_fails():
@@ -707,7 +1256,7 @@ def test_preview_exact_existing_row_is_duplicate():
     existing_record = SimpleNamespace(
         **parsed_data,
         id="existing-id",
-        item=55,
+        item=1,
     )
 
     service = create_service(
@@ -729,8 +1278,64 @@ def test_preview_exact_existing_row_is_duplicate():
     assert result["rows"][0]["duplicate_source"] == "DATABASE"
     assert result["rows"][0]["existing"] == {
         "id": "existing-id",
-        "item": 55,
+        "item": 1,
     }
+
+
+@pytest.mark.parametrize(
+    "source_date",
+    [
+        date(2026, 1, 2),
+        datetime(2026, 1, 2, 8, 30),
+        "02/01/2026",
+        "2026-01-02",
+    ],
+)
+def test_preview_treats_equivalent_date_formats_as_unchanged(source_date):
+    row = {
+        "item": 105,
+        "product": "TITLE",
+        "obu": "NW1",
+        "owner": "owner.test",
+        "item_type": "MEC",
+        "eco_type": "REGULAR",
+        "change_bom": "TRUE",
+        "status": "WORKING",
+        "receb": "NORMAL",
+        "eco": "ECO-EQUIVALENT-DATE",
+        "change_reason": "Motivo",
+        "hq_eco_release_date": source_date,
+        "az_eco_register_date": date(2026, 1, 5),
+    }
+    existing_record = SimpleNamespace(
+        item=105,
+        id="existing-id",
+        **{
+            **create_service().preview(
+                create_workbook(rows=[{
+                    **row,
+                    "hq_eco_release_date": date(2026, 1, 2),
+                    "change_bom": "YES",
+                }]),
+                "controle.xlsx",
+            )["rows"][0]["data"],
+            "hq_eco_release_date": datetime(2026, 1, 2),
+        },
+    )
+    service = create_service(
+        existing={"ECO-EQUIVALENT-DATE": [existing_record]}
+    )
+
+    result = service.preview(
+        create_workbook(rows=[row]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert result["rows"][0]["data"]["hq_eco_release_date"] == date(2026, 1, 2)
+    assert result["rows"][0]["data"]["change_bom"] == "YES"
+    assert result["rows"][0]["action"] == "DUPLICATE"
+    assert result["duplicate_rows"] == 1
 
 
 def test_preview_same_eco_with_different_data_is_new():
@@ -767,6 +1372,368 @@ def test_preview_same_eco_with_different_data_is_new():
     assert result["rows"][0]["existing"] is None
 
 
+def test_preview_same_item_same_eco_with_different_data_is_update():
+    baseline = create_service().preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+    existing_data = dict(
+        baseline["rows"][0]["data"]
+    )
+    existing_data["product"] = "DIFFERENT-PRODUCT"
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+
+    service = create_service(
+        existing={
+            "ECO-001": [existing_record],
+        }
+    )
+
+    result = service.preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    assert result["new_rows"] == 0
+    assert result["update_rows"] == 1
+    assert result["duplicate_rows"] == 0
+    assert result["conflict_rows"] == 0
+    assert result["can_import"] is True
+    assert result["rows"][0]["action"] == "UPDATE"
+    assert result["rows"][0]["existing"] == {
+        "id": "existing-id",
+        "item": 1,
+    }
+
+
+def test_preview_update_when_only_derived_field_changes():
+    baseline = create_service().preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    parsed = baseline["rows"][0]
+
+    existing_data = dict(parsed["data"])
+
+    # Os campos originais são idênticos.
+    # Apenas o campo derivado AU está diferente.
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+        au="OLD-AU",
+        group_name=parsed["derived"].get("group"),
+        month=parsed["derived"].get("month"),
+    )
+
+    service = create_service(
+        existing={"ECO-001": [existing_record]}
+    )
+
+    result = service.preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    assert result["new_rows"] == 0
+    assert result["update_rows"] == 1
+    assert result["duplicate_rows"] == 0
+    assert result["can_import"] is True
+    assert result["rows"][0]["action"] == "UPDATE"
+
+
+def test_preview_same_item_with_different_eco_is_conflict():
+    baseline = create_service().preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+    existing_data = dict(
+        baseline["rows"][0]["data"]
+    )
+    existing_data["eco"] = "ECO-OTHER"
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+
+    service = create_service(
+        existing={
+            "ECO-OTHER": [existing_record],
+        }
+    )
+
+    result = service.preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+
+    assert result["new_rows"] == 0
+    assert result["update_rows"] == 0
+    assert result["duplicate_rows"] == 0
+    assert result["conflict_rows"] == 1
+    assert result["can_import"] is False
+    assert result["rows"][0]["action"] == "CONFLICT"
+    assert "ITEM 1" in result["rows"][0]["errors"][0]
+    assert "ECO-OTHER" in result["rows"][0]["errors"][0]
+
+
+def test_preview_mixed_new_update_and_conflict_blocks_import_with_row_details():
+    rows = [
+        {
+            "item": 301,
+            "product": "TITLE ATUALIZADO",
+            "obu": "NW1",
+            "owner": "owner.test",
+            "item_type": "MEC",
+            "eco_type": "REGULAR",
+            "change_bom": "YES",
+            "status": "WORKING",
+            "receb": "NORMAL",
+            "eco": "ECO-MIX-UPDATE",
+            "change_reason": "Motivo",
+            "hq_eco_release_date": date(2026, 1, 2),
+            "az_eco_register_date": date(2026, 1, 5),
+        },
+        {
+            "item": 302,
+            "product": "TITLE NOVO",
+            "obu": "NW1",
+            "owner": "owner.test",
+            "item_type": "MEC",
+            "eco_type": "REGULAR",
+            "change_bom": "YES",
+            "status": "WORKING",
+            "receb": "NORMAL",
+            "eco": "ECO-MIX-NEW",
+            "change_reason": "Motivo",
+            "hq_eco_release_date": date(2026, 1, 2),
+            "az_eco_register_date": date(2026, 1, 5),
+        },
+        {
+            "item": 303,
+            "product": "TITLE EM CONFLITO",
+            "obu": "NW1",
+            "owner": "owner.test",
+            "item_type": "MEC",
+            "eco_type": "REGULAR",
+            "change_bom": "YES",
+            "status": "WORKING",
+            "receb": "NORMAL",
+            "eco": "ECO-MIX-INFORMADA",
+            "change_reason": "Motivo",
+            "hq_eco_release_date": date(2026, 1, 2),
+            "az_eco_register_date": date(2026, 1, 5),
+        },
+    ]
+    baseline = create_service().preview(
+        create_workbook(rows=rows),
+        "controle.xlsx",
+    )
+    update_data = dict(baseline["rows"][0]["data"])
+    update_data["product"] = "TITLE ORIGINAL"
+    update_record = SimpleNamespace(
+        **update_data,
+        id="update-id",
+        item=301,
+    )
+    conflict_data = dict(baseline["rows"][2]["data"])
+    conflict_data["eco"] = "ECO-MIX-ARMAZENADA"
+    conflict_record = SimpleNamespace(
+        **conflict_data,
+        id="conflict-id",
+        item=303,
+    )
+    service = create_service(
+        existing={
+            "ECO-MIX-UPDATE": [update_record],
+            "ECO-MIX-ARMAZENADA": [conflict_record],
+        }
+    )
+
+    result = service.preview(
+        create_workbook(rows=rows),
+        "controle.xlsx",
+    )
+
+    assert result["new_rows"] == 1
+    assert result["update_rows"] == 1
+    assert result["conflict_rows"] == 1
+    assert result["can_import"] is False
+    assert [row["action"] for row in result["rows"]] == [
+        "UPDATE",
+        "NEW",
+        "CONFLICT",
+    ]
+
+    conflict = result["rows"][2]
+    assert conflict["excel_row"] == 10
+    assert conflict["source_item"] == 303
+    assert conflict["eco"] == "ECO-MIX-INFORMADA"
+    assert "ECO-MIX-ARMAZENADA" in conflict["errors"][0]
+    assert "ECO-MIX-INFORMADA" in conflict["errors"][0]
+
+
+def test_get_import_changes_ignores_empty_cells():
+    service = create_service()
+    baseline = service.preview(
+        create_workbook(),
+        "controle.xlsx",
+    )
+    existing_data = dict(
+        baseline["rows"][0]["data"]
+    )
+    existing_record = SimpleNamespace(
+        **existing_data,
+        id="existing-id",
+        item=1,
+    )
+    spreadsheet_data = dict(
+        baseline["rows"][0]["data"]
+    )
+    spreadsheet_data["status"] = None
+    spreadsheet_data["comments"] = "   "
+
+    changes = service._get_import_changes(
+        {"data": spreadsheet_data},
+        existing_record,
+    )
+
+    assert changes == {}
+    assert existing_record.status == "RELEASED"
+    assert existing_record.comments == existing_data["comments"]
+
+
+def test_get_derived_import_changes():
+    service = create_service()
+
+    existing = SimpleNamespace(
+        au="OLD-AU",
+        group_name="OLD-GROUP",
+        month="JAN",
+    )
+
+    parsed_row = {
+        "derived": {
+            "au": "NEW-AU",
+            "group": "NEW-GROUP",
+            "month": "FEB",
+        }
+    }
+
+    changes = service._get_derived_import_changes(
+        parsed_row,
+        existing,
+    )
+
+    assert changes == {
+        "au": "NEW-AU",
+        "group_name": "NEW-GROUP",
+        "month": "FEB",
+    }
+
+    # Valores vazios não devem sobrescrever os existentes.
+    parsed_row["derived"] = {
+        "au": None,
+        "group": "",
+        "month": "   ",
+    }
+
+    changes = service._get_derived_import_changes(
+        parsed_row,
+        existing,
+    )
+
+    assert changes == {}
+
+
+def test_validate_import_items_before_write_detects_conflicts():
+    service = create_service()
+
+    new_row = {
+        "source_item": 2,
+        "eco": "ECO-NEW",
+    }
+
+    update_row = {
+        "source_item": 1,
+        "eco": "ECO-EXISTING",
+    }
+
+    existing_record = SimpleNamespace(
+        id="existing-id",
+        item=1,
+        eco="ECO-EXISTING",
+    )
+
+    # Cenário 1: NEW disponível e UPDATE válido.
+    service._locked_existing_rows_by_item = (
+        lambda items: {1: existing_record}
+    )
+
+    result = service._validate_import_items_before_write(
+        [new_row],
+        [update_row],
+    )
+
+    assert result == {1: existing_record}
+
+    # Cenário 2: ITEM novo já cadastrado.
+    service._locked_existing_rows_by_item = (
+        lambda items: {
+            1: existing_record,
+            2: SimpleNamespace(
+                item=2,
+                eco="ECO-OTHER",
+            ),
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        service._validate_import_items_before_write(
+            [new_row],
+            [update_row],
+        )
+
+    assert exc.value.status_code == 409
+
+    # Cenário 3: ITEM existente pertence a outra ECO.
+    service._locked_existing_rows_by_item = (
+        lambda items: {
+            1: SimpleNamespace(
+                item=1,
+                eco="ECO-DIFFERENT",
+            ),
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        service._validate_import_items_before_write(
+            [new_row],
+            [update_row],
+        )
+
+    assert exc.value.status_code == 409
+
+    # Cenário 4: ITEM de UPDATE desapareceu.
+    service._locked_existing_rows_by_item = (
+        lambda items: {}
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        service._validate_import_items_before_write(
+            [],
+            [update_row],
+        )
+
+    assert exc.value.status_code == 409
+
+
 def test_preview_mixed_new_and_duplicate_rows_can_import():
 
     new_row = {
@@ -791,7 +1758,7 @@ def test_preview_mixed_new_and_duplicate_rows_can_import():
     existing_record = SimpleNamespace(
         **baseline["rows"][0]["data"],
         id="existing-id",
-        item=55,
+        item=1,
     )
     different_row = {
         **new_row,
