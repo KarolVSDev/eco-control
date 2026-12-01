@@ -1,4 +1,6 @@
 import io
+import zipfile
+import xml.etree.ElementTree as ET
 
 from datetime import date, datetime
 from types import SimpleNamespace
@@ -2464,3 +2466,340 @@ def test_gap_14d_is_not_imported_or_persisted(calculated_value):
     assert not hasattr(persisted[0], "gap_14d")
     assert all(getattr(persisted[0], column.name) != calculated_value
                for column in persisted[0].__table__.columns)
+
+
+def make_item_workbook(items):
+    rows = []
+    for index, item in enumerate(items):
+        rows.append({
+            "item": None if isinstance(item, str) and item.startswith("=") else item,
+            "product": "AAA",
+            "obu": "NW1",
+            "owner": "owner.test",
+            "item_type": "MEC",
+            "eco_type": "REGULAR",
+            "status": "WORKING",
+            "eco": f"ECO-ITEM-{index + 1}",
+            "az_eco_register_date": date(2026, 1, 5),
+        })
+
+    content = create_workbook(rows=rows)
+    formulas = [
+        (8 + index, item)
+        for index, item in enumerate(items)
+        if isinstance(item, str) and item.startswith("=")
+    ]
+    if formulas:
+        content = edit_workbook(
+            content,
+            lambda sheet: [
+                setattr(sheet.cell(row=row, column=2), "value", formula)
+                for row, formula in formulas
+            ],
+        )
+    return content
+
+
+def set_formula_cache(content, row_number, value):
+    """Add a synthetic cached result to a formula cell in an XLSX package."""
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    worksheet_path = "xl/worksheets/sheet1.xml"
+    source = io.BytesIO(content)
+    output = io.BytesIO()
+
+    with zipfile.ZipFile(source, "r") as input_zip:
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as output_zip:
+            for entry in input_zip.infolist():
+                entry_data = input_zip.read(entry.filename)
+                if entry.filename == worksheet_path:
+                    root = ET.fromstring(entry_data)
+                    cell = root.find(
+                        f".//{{{namespace}}}c[@r='B{row_number}']"
+                    )
+                    assert cell is not None
+                    assert cell.find(f"{{{namespace}}}f") is not None
+                    value_node = cell.find(f"{{{namespace}}}v")
+                    if value_node is None:
+                        value_node = ET.SubElement(
+                            cell,
+                            f"{{{namespace}}}v",
+                        )
+                    value_node.text = str(value)
+                    entry_data = ET.tostring(
+                        root,
+                        encoding="utf-8",
+                        xml_declaration=True,
+                    )
+                output_zip.writestr(entry, entry_data)
+
+    return output.getvalue()
+
+
+def test_preview_accepts_integer_and_numeric_text_items():
+    result = create_service().preview(
+        make_item_workbook([10, "11"]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert [row["source_item"] for row in result["rows"]] == [10, 11]
+
+
+def test_preview_resolves_item_formula_without_cached_result():
+    result = create_service().preview(
+        make_item_workbook([10, "=B8+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert [row["source_item"] for row in result["rows"]] == [10, 11]
+
+
+def test_preview_resolves_formula_with_whitespace_and_absolute_reference():
+    result = create_service().preview(
+        make_item_workbook([10, "= $B$8  +  2 "]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert result["rows"][1]["source_item"] == 12
+
+
+def test_preview_resolves_multiple_dependent_item_formulas():
+    result = create_service().preview(
+        make_item_workbook([10, "=B8+1", "=B9+1", "=B10+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 0
+    assert [row["source_item"] for row in result["rows"]] == [10, 11, 12, 13]
+
+
+def test_preview_checks_stored_formula_result_when_available():
+    content = set_formula_cache(
+        make_item_workbook([10, "=B8+1"]),
+        row_number=9,
+        value=11,
+    )
+
+    result = create_service().preview(content, "controle.xlsx")
+
+    assert result["error_rows"] == 0
+    assert result["rows"][1]["source_item"] == 11
+
+
+def test_preview_rejects_divergent_stored_formula_result():
+    content = set_formula_cache(
+        make_item_workbook([10, "=B8+1"]),
+        row_number=9,
+        value=12,
+    )
+
+    result = create_service().preview(content, "controle.xlsx")
+
+    assert result["can_import"] is False
+    formula_row = next(row for row in result["rows"] if row["excel_row"] == 9)
+    assert formula_row["action"] == "ERROR"
+    assert any("diverge" in error for error in formula_row["errors"])
+
+
+def test_preview_rejects_reference_to_empty_item_cell():
+    result = create_service().preview(
+        make_item_workbook([None, "=B8+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["can_import"] is False
+    assert any(
+        "B8 está vazia" in error
+        for row in result["rows"]
+        for error in row["errors"]
+    )
+    assert any(
+        "referência B8 inválida" in error
+        for row in result["rows"]
+        for error in row["errors"]
+    )
+
+
+def test_preview_rejects_circular_item_formula_references():
+    result = create_service().preview(
+        make_item_workbook(["=B9+1", "=B8+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 2
+    assert all(
+        any("circular" in error for error in row["errors"])
+        for row in result["rows"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("formula", "message"),
+    [
+        ("=B1048577+1", "fora do intervalo permitido"),
+        ("=B7+1", "fora do intervalo permitido"),
+        ("=SUM(B8)+1", "fórmula não suportada"),
+    ],
+)
+def test_preview_rejects_out_of_bounds_and_unsupported_item_formulas(
+    formula,
+    message,
+):
+    result = create_service().preview(
+        make_item_workbook([10, formula]),
+        "controle.xlsx",
+    )
+
+    assert result["can_import"] is False
+    formula_row = next(row for row in result["rows"] if row["excel_row"] == 9)
+    assert any(message in error for error in formula_row["errors"])
+
+
+@pytest.mark.parametrize(
+    ("items", "message"),
+    [
+        ([0], "inteiro positivo"),
+        ([-1], "inteiro positivo"),
+        ([1.5], "número inteiro"),
+        ([1, "=B8+-1"], "inteiro positivo"),
+        ([1, "=B8+0.5"], "fórmula não suportada"),
+    ],
+)
+def test_preview_rejects_non_positive_or_non_integer_item_results(items, message):
+    result = create_service().preview(
+        make_item_workbook(items),
+        "controle.xlsx",
+    )
+
+    assert result["can_import"] is False
+    assert any(
+        message in error
+        for row in result["rows"]
+        for error in row["errors"]
+    )
+
+
+def test_preview_detects_duplicate_items_after_formula_resolution():
+    result = create_service().preview(
+        make_item_workbook([10, "=B8+0"]),
+        "controle.xlsx",
+    )
+
+    assert result["error_rows"] == 2
+    assert all(row["action"] == "ERROR" for row in result["rows"])
+    assert all(
+        any("ITEM 10 repetido" in error for error in row["errors"])
+        for row in result["rows"]
+    )
+
+
+def test_formula_item_matches_existing_record_and_can_update_it():
+    baseline = create_service().preview(
+        make_item_workbook([10, 11]),
+        "controle.xlsx",
+    )
+    existing_data = dict(baseline["rows"][1]["data"])
+    existing_data["product"] = "OLD-PRODUCT"
+    existing_record = SimpleNamespace(
+        **existing_data,
+        item=11,
+        id="existing-item-10",
+    )
+    service = create_service(existing={"ECO-ITEM-2": [existing_record]})
+    content = make_item_workbook(
+        [10, "=B8+1"]
+    )
+
+    result = service.preview(
+        content,
+        "controle.xlsx",
+    )
+
+    assert result["update_rows"] == 1
+    assert result["rows"][1]["action"] == "UPDATE"
+    assert result["rows"][1]["source_item"] == existing_record.item
+
+
+def test_formula_item_with_different_eco_is_conflict():
+    baseline = create_service().preview(
+        make_item_workbook([10, 11]),
+        "controle.xlsx",
+    )
+    existing_record = SimpleNamespace(
+        **baseline["rows"][1]["data"],
+        item=11,
+        id="existing-item-10",
+    )
+    existing_record.eco = "ECO-OTHER"
+    service = create_service(existing={"ECO-OTHER": [existing_record]})
+    content = make_item_workbook(
+        [10, "=B8+1"]
+    )
+
+    result = service.preview(
+        content,
+        "controle.xlsx",
+    )
+
+    assert result["conflict_rows"] == 1
+    formula_row = next(row for row in result["rows"] if row["excel_row"] == 9)
+    assert formula_row["action"] == "CONFLICT"
+
+
+def test_formula_preview_does_not_write_to_database():
+    service = create_service()
+    service.db = Mock()
+
+    result = service.preview(
+        make_item_workbook([10, "=B8+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["can_import"] is True
+    service.db.add.assert_not_called()
+    service.db.flush.assert_not_called()
+    service.db.commit.assert_not_called()
+
+
+def test_formula_import_persists_resolved_items():
+    service = create_service()
+    persisted = []
+    service.db = SimpleNamespace(
+        add=persisted.append,
+        flush=lambda: None,
+        commit=lambda: None,
+        rollback=lambda: None,
+    )
+    service.ecos.next_position = lambda: 20
+    service.history.add = lambda history: None
+
+    result = service.import_file(
+        make_item_workbook([10, "=B8+1"]),
+        "controle.xlsx",
+    )
+
+    assert result["imported_rows"] == 2
+    assert [eco.item for eco in persisted] == [10, 11]
+
+
+def test_formula_import_error_blocks_all_writes():
+    service = create_service()
+    service.db = SimpleNamespace(
+        add=Mock(),
+        flush=Mock(),
+        commit=Mock(),
+        rollback=Mock(),
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        service.import_file(
+            make_item_workbook([10, "=SUM(B8)"]),
+            "controle.xlsx",
+        )
+
+    assert exc.value.status_code == 422
+    service.db.add.assert_not_called()
+    service.db.flush.assert_not_called()
+    service.db.commit.assert_not_called()

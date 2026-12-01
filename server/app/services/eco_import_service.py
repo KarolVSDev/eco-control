@@ -69,6 +69,13 @@ class EcoImportService:
 
     EMPTY_ROWS_TO_STOP = 100
 
+    MAX_EXCEL_ROW = 1_048_576
+
+    ITEM_FORMULA_PATTERN = re.compile(
+        r"^\s*=\s*\$?B\$?([0-9]+)\s*\+\s*([+-]?[0-9]+)\s*$",
+        re.IGNORECASE,
+    )
+
 
     # =========================================================
     # COLUNAS DA PLANILHA
@@ -1383,6 +1390,194 @@ class EcoImportService:
             return None
 
 
+    @classmethod
+    def _resolve_source_items(
+        cls,
+        worksheet,
+        cached_worksheet,
+        start_row,
+        end_row,
+    ):
+        """Resolve numeric ITEM cells and the supported safe formula subset."""
+        source_cells = {}
+
+        formula_rows = worksheet.iter_rows(
+            min_row=start_row,
+            max_row=end_row,
+            min_col=2,
+            max_col=2,
+        )
+        cached_rows = cached_worksheet.iter_rows(
+            min_row=start_row,
+            max_row=end_row,
+            min_col=2,
+            max_col=2,
+        )
+
+        for row_number, (formula_cells, cached_cells) in enumerate(
+            zip(formula_rows, cached_rows),
+            start=start_row,
+        ):
+            formula_cell = formula_cells[0]
+            cached_cell = cached_cells[0]
+            source_cells[row_number] = (
+                formula_cell.value,
+                formula_cell.data_type == "f",
+                cached_cell.value,
+            )
+
+        resolved = {}
+
+        def resolve(row_number):
+            if row_number in resolved:
+                return resolved[row_number]
+
+            path = []
+            visited = set()
+            current_row = row_number
+
+            while current_row not in resolved:
+                if current_row in visited:
+                    resolved[current_row] = (
+                        None,
+                        f"referência circular detectada em B{current_row}.",
+                    )
+                    break
+
+                visited.add(current_row)
+                cell_value, is_formula, cached_value = source_cells.get(
+                    current_row,
+                    (None, False, None),
+                )
+
+                if not is_formula:
+                    item = cls._source_item(cell_value)
+                    if item is None:
+                        resolved[current_row] = (
+                            None,
+                            f"B{current_row} está vazia ou não contém "
+                            "um número inteiro.",
+                        )
+                    elif item <= 0:
+                        resolved[current_row] = (
+                            None,
+                            f"B{current_row} deve conter um inteiro positivo.",
+                        )
+                    else:
+                        resolved[current_row] = (item, None)
+                    break
+
+                match = cls.ITEM_FORMULA_PATTERN.fullmatch(
+                    str(cell_value or "")
+                )
+                if match is None:
+                    resolved[current_row] = (
+                        None,
+                        f"fórmula não suportada em B{current_row}. "
+                        "Use um valor inteiro ou uma fórmula no formato "
+                        "=B<linha>+<inteiro>.",
+                    )
+                    break
+
+                referenced_row_text, offset_text = match.groups()
+                if len(referenced_row_text) > 7:
+                    resolved[current_row] = (
+                        None,
+                        f"referência de linha fora dos limites em B{current_row}.",
+                    )
+                    break
+
+                referenced_row = int(referenced_row_text)
+                if (
+                    referenced_row < start_row
+                    or referenced_row > end_row
+                    or referenced_row > cls.MAX_EXCEL_ROW
+                ):
+                    resolved[current_row] = (
+                        None,
+                        f"referência B{referenced_row} em B{current_row} "
+                        "está fora do intervalo permitido "
+                        f"({start_row} a {end_row}).",
+                    )
+                    break
+
+                offset_digits = offset_text.lstrip("+-")
+                if len(offset_digits) > 10:
+                    resolved[current_row] = (
+                        None,
+                        f"constante inteira fora dos limites em B{current_row}.",
+                    )
+                    break
+
+                path.append(
+                    (
+                        current_row,
+                        referenced_row,
+                        int(offset_text),
+                        cached_value,
+                    )
+                )
+                current_row = referenced_row
+
+            for (
+                formula_row,
+                referenced_row,
+                offset,
+                cached_value,
+            ) in reversed(path):
+                referenced_item, reference_error = resolved.get(
+                    referenced_row,
+                    (None, "ITEM referenciado não pôde ser resolvido."),
+                )
+
+                if reference_error:
+                    reason = (
+                        "a cadeia contém uma referência circular."
+                        if "circular" in reference_error
+                        else "a célula referenciada não contém um ITEM válido."
+                    )
+                    resolved[formula_row] = (
+                        None,
+                        f"referência B{referenced_row} inválida: {reason}",
+                    )
+                    continue
+
+                item = referenced_item + offset
+                if item <= 0:
+                    resolved[formula_row] = (
+                        None,
+                        f"o resultado da fórmula em B{formula_row} "
+                        "deve ser um inteiro positivo.",
+                    )
+                    continue
+
+                if cached_value not in (None, ""):
+                    cached_item = cls._source_item(cached_value)
+                    if cached_item is None or cached_item <= 0:
+                        resolved[formula_row] = (
+                            None,
+                            f"o resultado armazenado para B{formula_row} "
+                            "não é um inteiro positivo.",
+                        )
+                        continue
+                    if cached_item != item:
+                        resolved[formula_row] = (
+                            None,
+                            f"o resultado armazenado ({cached_item}) diverge "
+                            f"do resultado da fórmula ({item}) em B{formula_row}.",
+                        )
+                        continue
+
+                resolved[formula_row] = (item, None)
+
+            return resolved[row_number]
+
+        for row_number in source_cells:
+            resolve(row_number)
+
+        return resolved
+
+
     # =========================================================
     # PARSE DA LINHA
     # =========================================================
@@ -1392,6 +1587,8 @@ class EcoImportService:
         cells,
         row_number,
         workbook_epoch,
+        source_item=None,
+        source_item_error=None,
     ):
         data = {}
 
@@ -1400,16 +1597,11 @@ class EcoImportService:
         warnings = []
 
 
-        source_item = None
+        if source_item is None and source_item_error is None and len(cells) >= 2:
+            source_item = self._source_item(cells[1].value)
 
-
-        if len(cells) >= 2:
-
-            source_item = (
-                self._source_item(
-                    cells[1].value
-                )
-            )
+        if source_item_error:
+            errors.append(f"ITEM inválido: {source_item_error}")
 
 
         # -----------------------------------------------------
@@ -2506,6 +2698,9 @@ class EcoImportService:
         # ABRIR WORKBOOK
         # -----------------------------------------------------
 
+        workbook = None
+        cached_workbook = None
+
         try:
 
             workbook = (
@@ -2518,8 +2713,24 @@ class EcoImportService:
                 )
             )
 
+            cached_workbook = (
+                load_workbook(
+                    filename=io.BytesIO(
+                        file_bytes
+                    ),
+                    read_only=True,
+                    data_only=True,
+                )
+            )
+
 
         except Exception as exc:
+
+            if cached_workbook is not None:
+                cached_workbook.close()
+
+            if workbook is not None:
+                workbook.close()
 
             raise HTTPException(
                 status_code=422,
@@ -2553,6 +2764,10 @@ class EcoImportService:
 
 
             worksheet = workbook[
+                self.SHEET_NAME
+            ]
+
+            cached_worksheet = cached_workbook[
                 self.SHEET_NAME
             ]
 
@@ -2618,6 +2833,13 @@ class EcoImportService:
                 self.MAX_SCAN_ROWS,
             )
 
+            source_items_by_row = self._resolve_source_items(
+                worksheet,
+                cached_worksheet,
+                start_row,
+                end_row,
+            )
+
 
             for row_number, cells in enumerate(
                 worksheet.iter_rows(
@@ -2652,12 +2874,17 @@ class EcoImportService:
                 consecutive_empty = 0
 
 
-                parsed = (
-                    self._parse_row(
-                        cells,
-                        row_number,
-                        workbook.epoch,
-                    )
+                source_item, source_item_error = source_items_by_row.get(
+                    row_number,
+                    (None, "ITEM fora do intervalo de leitura."),
+                )
+
+                parsed = self._parse_row(
+                    cells,
+                    row_number,
+                    workbook.epoch,
+                    source_item=source_item,
+                    source_item_error=source_item_error,
                 )
 
 
@@ -2736,9 +2963,13 @@ class EcoImportService:
                     or isinstance(source_item, bool)
                     or source_item <= 0
                 ):
-                    row["errors"].append(
-                        "ITEM ausente ou inválido na planilha."
-                    )
+                    if not any(
+                        error.startswith("ITEM inválido:")
+                        for error in row["errors"]
+                    ):
+                        row["errors"].append(
+                            "ITEM ausente ou inválido na planilha."
+                        )
 
                 elif source_item in seen_items:
                     row["errors"].append(
@@ -3121,6 +3352,7 @@ class EcoImportService:
 
         finally:
 
+            cached_workbook.close()
             workbook.close()
 
 
