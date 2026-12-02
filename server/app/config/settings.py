@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     admin_email: str = ""
     admin_password: str = ""
     admin_name: str = "Administrador"
+    enable_eco_base_replacement: bool = False
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

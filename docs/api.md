@@ -1309,3 +1309,17 @@ A especificação interativa disponível no Swagger continua sendo a principal r
 ```text
 http://localhost:8000/docs
 ```
+
+## Substituição temporária da base de ECOs
+
+Os endpoints abaixo exigem autenticação de administrador ativo. A flag do backend `ENABLE_ECO_BASE_REPLACEMENT` tem valor padrão `false`. Prévia e confirmação retornam `404` com a flag desabilitada.
+
+| Método | Rota | Contrato |
+| --- | --- | --- |
+| GET | `/api/v1/ecos/base-replacement/availability` | Retorna `enabled` com o estado da flag. |
+| POST | `/api/v1/ecos/base-replacement/preview` | Recebe `file` como multipart, com XLSX de até 500 MB e aba CTRL GERAL. Aceita `page` a partir de 1. Retorna `current_rows`, `new_rows`, `error_rows`, `duplicate_rows`, `warning_rows`, `can_replace`, `preview_token`, `issue_pages` e `issues` com linha, erros e avisos. A página limita os diagnósticos retornados e a validação cobre toda a planilha. |
+| POST | `/api/v1/ecos/base-replacement/confirm` | Recebe `file`, `preview_token`, `confirmation=SUBSTITUIR` e `backup_confirmed=true` como multipart. Retorna `previous_rows` e `inserted_rows` após o commit. |
+
+A prévia é somente leitura e compara as linhas entre si. Planilhas com erros, duplicidades ou sem ECOs válidas não recebem token. Arquivo ilegível, vazio ou confirmação inválida retornam `422`; o excesso de tamanho retorna `413`. A confirmação revalida o arquivo completo. O token tem validade de 15 minutos e está vinculado ao administrador, aos bytes do arquivo, à versão da base e aos mapeamentos. Lock ocupado, prévia já utilizada, alterações desde a prévia ou chaves estrangeiras apontando para `ecos` retornam `409`.
+
+A confirmação substitui as linhas e registra o evento de auditoria em uma transação PostgreSQL. Consulte o [runbook de substituição](runbook-substituicao-base-ecos.md) para a janela de manutenção, backup, verificação e recuperação.
