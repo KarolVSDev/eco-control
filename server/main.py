@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.bootstrap_admin import bootstrap_initial_admin
 from app.config.settings import settings
-from app.controller import gap_report_controller
+from app.controller import eco_base_replacement_controller, gap_report_controller
 from app.controller import auth_controller,eco_controller,dashboard_controller,history_controller,admin_controller,settings_controller
 
 
@@ -21,6 +21,7 @@ app.add_middleware(CORSMiddleware,allow_origins=settings.cors_list,allow_credent
 app.include_router(auth_controller.router,prefix='/api/v1')
 app.include_router(gap_report_controller.router, prefix='/api/v1')
 app.include_router(eco_controller.router,prefix='/api/v1')
+app.include_router(eco_base_replacement_controller.router, prefix='/api/v1')
 app.include_router(dashboard_controller.router,prefix='/api/v1')
 app.include_router(history_controller.router,prefix='/api/v1')
 app.include_router(admin_controller.router,prefix='/api/v1')

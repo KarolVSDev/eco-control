@@ -2,8 +2,12 @@ import {
   Component,
   OnInit,
   OnDestroy,
+  ElementRef,
+  HostListener,
+  ViewChild,
   inject,
 } from '@angular/core';
+import { HttpErrorResponse } from '@angular/common/http';
 
 import {
   ApiService,
@@ -31,6 +35,34 @@ import {
   isCalculatedField,
 } from './eco-fields';
 
+
+interface EcoReplacementPreview {
+  current_rows: number;
+  new_rows: number;
+  error_rows: number;
+  duplicate_rows: number;
+  warning_rows: number;
+  can_replace: boolean;
+  preview_token: string | null;
+  issue_pages: number;
+  issues: { excel_row: number; errors: string[]; warnings: string[] }[];
+}
+
+interface EcoReplacementResult {
+  previous_rows: number;
+  inserted_rows: number;
+  removed_rows?: number;
+  current_rows?: number;
+  warning_rows?: number;
+}
+
+type ReplacementIssueKind = 'Erro' | 'Duplicidade' | 'Aviso';
+
+interface ReplacementDiagnostic {
+  excelRow: number;
+  kind: ReplacementIssueKind;
+  messages: string[];
+}
 
 interface EcoImportPreviewRow {
   excel_row: number;
@@ -149,6 +181,46 @@ export class EcoControlComponent
   importModalOpen = false;
 
   importFile: File | null = null;
+  replacementEnabled = false;
+  replacementOpen = false;
+  replacementOperation: 'analyzing' | 'paging' | 'replacing' | null = null;
+  replacementFile: File | null = null;
+  replacementPreview: EcoReplacementPreview | null = null;
+  replacementPage = 1;
+  replacementConfirmation = '';
+  replacementBackup = false;
+  replacementError = '';
+  replacementResult: EcoReplacementResult | null = null;
+  replacementFilter: 'Todos' | ReplacementIssueKind = 'Todos';
+  replacementDiagnostics: ReplacementDiagnostic[] = [];
+  visibleReplacementDiagnostics: ReplacementDiagnostic[] = [];
+  readonly replacementNumber = new Intl.NumberFormat('pt-BR');
+  private readonly replacementPages = new Map<number, ReplacementDiagnostic[]>();
+  private replacementDialogElement?: HTMLElement;
+  private replacementTrigger?: HTMLElement;
+
+  @ViewChild('replacementDialog')
+  set replacementDialog(dialog: ElementRef<HTMLElement> | undefined) {
+    this.replacementDialogElement = dialog?.nativeElement;
+    if (dialog) queueMicrotask(() => this.replacementDialogElement?.focus());
+  }
+
+  get replacementBusy(): boolean {
+    return this.replacementOperation !== null;
+  }
+
+  get canConfirmReplacement(): boolean {
+    return this.permissions.isAdmin && this.replacementEnabled && this.replacementOpen
+      && !!this.replacementFile && !!this.replacementPreview?.can_replace
+      && !!this.replacementPreview.preview_token && !this.replacementBusy
+      && !this.replacementResult && this.replacementBackup
+      && this.replacementConfirmation === 'SUBSTITUIR';
+  }
+
+  get replacementDiagnosticTotal(): number {
+    const preview = this.replacementPreview;
+    return preview ? preview.error_rows + preview.duplicate_rows + preview.warning_rows : 0;
+  }
 
   importPreview: EcoImportPreview | null = null;
 
@@ -255,7 +327,7 @@ export class EcoControlComponent
 
   private refreshPaused(): boolean {
     return this.drawerEditing || this.drawerSaving || this.cellSaving.size > 0
-      || this.creatingEco || this.deletingSelected || this.importingFile
+      || this.creatingEco || this.deletingSelected || this.importingFile || this.replacementOpen
       || !!this.document.activeElement?.closest('.eco-table input, .eco-table textarea, .eco-table select');
   }
 
@@ -302,6 +374,14 @@ export class EcoControlComponent
         next: () => {
 
           this.applyPermissions();
+          if (this.permissions.isAdmin) {
+            this.api.get<{ enabled: boolean }>('/ecos/base-replacement/availability')
+              .pipe(takeUntil(this.destroyed$))
+              .subscribe({
+                next: response => this.replacementEnabled = response.enabled,
+                error: () => this.replacementEnabled = false,
+              });
+          }
 
           this.load();
         },
@@ -2144,6 +2224,188 @@ export class EcoControlComponent
       });
   }
 
+
+  openReplacement(trigger: HTMLElement): void {
+    if (this.replacementOpen || this.replacementBusy) return;
+    this.replacementTrigger = trigger;
+    this.replacementResult = null;
+    this.replacementFile = null;
+    this.resetReplacementPreview();
+    this.replacementOpen = true;
+  }
+
+  closeReplacement(): void {
+    if (!this.replacementOpen || this.replacementBusy) return;
+    this.replacementOpen = false;
+    this.replacementFile = null;
+    this.resetReplacementPreview();
+    this.replacementResult = null;
+    this.replacementTrigger?.focus();
+    this.replacementTrigger = undefined;
+  }
+
+  @HostListener('document:keydown.escape', ['$event'])
+  onReplacementEscape(event: KeyboardEvent): void {
+    if (!this.replacementOpen) return;
+    event.preventDefault();
+    this.closeReplacement();
+  }
+
+  @HostListener('document:keydown.tab', ['$event'])
+  keepReplacementFocus(event: KeyboardEvent): void {
+    const dialog = this.replacementDialogElement;
+    if (!dialog || !this.replacementOpen) return;
+
+    const controls = Array.from(dialog.querySelectorAll<HTMLElement>(
+      'button:enabled, input:enabled, select:enabled, [tabindex="0"]',
+    )).filter(control => control.getClientRects().length > 0);
+    const active = this.document.activeElement;
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+
+    if (!controls.some(control => control === active) || active === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last ?? dialog : first ?? dialog).focus();
+    }
+  }
+
+  selectReplacementFile(event: Event): void {
+    if (this.replacementBusy) return;
+    this.replacementFile = (event.target as HTMLInputElement).files?.[0] ?? null;
+    this.resetReplacementPreview();
+  }
+
+  private resetReplacementPreview(): void {
+    this.replacementPreview = null;
+    this.replacementPage = 1;
+    this.replacementPages.clear();
+    this.replacementDiagnostics = [];
+    this.setReplacementFilter('Todos');
+    this.replacementConfirmation = '';
+    this.replacementBackup = false;
+    this.replacementError = '';
+  }
+
+  previewReplacement(): void {
+    if (!this.replacementFile || this.replacementBusy || this.replacementResult) return;
+    this.resetReplacementPreview();
+    this.requestReplacementPage(1, 'analyzing');
+  }
+
+  goToReplacementPage(page: number): void {
+    if (this.replacementBusy || !this.replacementPreview ||
+        page < 1 || page > this.replacementPreview.issue_pages) return;
+
+    const cached = this.replacementPages.get(page);
+    if (cached) {
+      this.showReplacementPage(page, cached);
+      return;
+    }
+    this.requestReplacementPage(page, 'paging');
+  }
+
+  setReplacementFilter(filter: 'Todos' | ReplacementIssueKind): void {
+    this.replacementFilter = filter;
+    this.visibleReplacementDiagnostics = filter === 'Todos'
+      ? this.replacementDiagnostics
+      : this.replacementDiagnostics.filter(diagnostic => diagnostic.kind === filter);
+  }
+
+  private showReplacementPage(page: number, diagnostics: ReplacementDiagnostic[]): void {
+    this.replacementPage = page;
+    this.replacementDiagnostics = diagnostics;
+    this.setReplacementFilter(this.replacementFilter);
+  }
+
+  private requestReplacementPage(page: number, operation: 'analyzing' | 'paging'): void {
+    if (!this.replacementFile) return;
+    const data = new FormData();
+    data.append('file', this.replacementFile);
+    this.replacementOperation = operation;
+    this.replacementError = '';
+    this.api.post<EcoReplacementPreview>('/ecos/base-replacement/preview', data, { page })
+      .pipe(takeUntil(this.destroyed$), finalize(() => this.replacementOperation = null))
+      .subscribe({
+        next: preview => {
+          if (operation === 'analyzing') this.replacementPreview = preview;
+          const diagnostics = this.groupReplacementDiagnostics(preview.issues);
+          this.replacementPages.set(page, diagnostics);
+          this.showReplacementPage(page, diagnostics);
+        },
+        error: error => this.replacementError = this.replacementErrorMessage(error, false),
+      });
+  }
+
+  private groupReplacementDiagnostics(issues: EcoReplacementPreview['issues']): ReplacementDiagnostic[] {
+    const errors: ReplacementDiagnostic[] = [];
+    const duplicates: ReplacementDiagnostic[] = [];
+    const warnings: ReplacementDiagnostic[] = [];
+    const duplicateMessage = 'Registro duplicado na planilha.';
+
+    for (const issue of issues) {
+      const messages = issue.errors.filter(message => message !== duplicateMessage);
+      if (messages.length) errors.push({ excelRow: issue.excel_row, kind: 'Erro', messages });
+      if (issue.errors.includes(duplicateMessage)) {
+        duplicates.push({ excelRow: issue.excel_row, kind: 'Duplicidade', messages: [duplicateMessage] });
+      }
+      if (issue.warnings.length) {
+        warnings.push({ excelRow: issue.excel_row, kind: 'Aviso', messages: issue.warnings });
+      }
+    }
+    return [...errors, ...duplicates, ...warnings];
+  }
+
+  confirmReplacement(body: HTMLElement): void {
+    const token = this.replacementPreview?.preview_token;
+    if (!this.canConfirmReplacement || !this.replacementFile || !token) return;
+
+    const data = new FormData();
+    data.append('file', this.replacementFile);
+    data.append('preview_token', token);
+    data.append('confirmation', this.replacementConfirmation);
+    data.append('backup_confirmed', String(this.replacementBackup));
+    this.replacementOperation = 'replacing';
+    this.replacementError = '';
+    this.replacementDialogElement?.focus();
+    body.scrollTop = 0;
+    this.api.post<EcoReplacementResult>('/ecos/base-replacement/confirm', data)
+      .pipe(takeUntil(this.destroyed$), finalize(() => this.replacementOperation = null))
+      .subscribe({
+        next: result => {
+          this.replacementResult = result;
+          body.scrollTop = 0;
+          this.selectedRowIds.clear();
+          this.selectedRow = null;
+          this.viewingRow = null;
+          this.drawerEditing = false;
+          this.drawerDraft = {};
+          this.page = 1;
+          this.load();
+        },
+        error: error => {
+          if (this.replacementPreview) this.replacementPreview.preview_token = null;
+          this.replacementConfirmation = '';
+          this.replacementBackup = false;
+          this.replacementError = this.replacementErrorMessage(error, true);
+          body.scrollTop = 0;
+        },
+      });
+  }
+
+  private replacementErrorMessage(error: HttpErrorResponse, confirming: boolean): string {
+    const detail = error.error?.detail;
+    if (confirming && error.error?.rolled_back === true) {
+      return 'Não foi possível concluir a substituição. A base anterior foi preservada.';
+    }
+    if (confirming && (error.status === 0 || error.status === 408 || error.status >= 500 ||
+        (error.status >= 200 && error.status < 300))) {
+      return 'Não foi possível confirmar o resultado da substituição. Verifique a base e o histórico antes de tentar novamente.';
+    }
+    if (typeof detail === 'string') return detail;
+    return confirming
+      ? 'Não foi possível concluir a substituição. Analise a planilha novamente para gerar uma nova prévia.'
+      : 'Não foi possível carregar a análise da planilha. Verifique o arquivo e a conexão com a API.';
+  }
 
   deleteSelectedEcos(): void {
 

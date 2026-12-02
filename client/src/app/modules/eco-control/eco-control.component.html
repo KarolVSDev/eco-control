@@ -134,6 +134,16 @@
       </button>
 
       <button
+        #replacementButton
+        *ngIf="permissions.isAdmin && replacementEnabled"
+        class="eco-toolbar-button"
+        type="button"
+        (click)="openReplacement(replacementButton); $event.stopPropagation()"
+      >
+        Substituir base
+      </button>
+
+      <button
         *ngIf="
           permissions.isAdmin
           &&
@@ -1768,6 +1778,171 @@
   <!-- ================================================= -->
   <!-- IMPORTAÇÃO XLSX -->
   <!-- ================================================= -->
+
+  <div *ngIf="replacementOpen" class="import-overlay" (click)="closeReplacement()">
+    <section #replacementDialog class="import-modal replacement-modal" role="dialog" aria-modal="true"
+             aria-labelledby="replacement-title" aria-describedby="replacement-subtitle"
+             tabindex="-1" (click)="$event.stopPropagation()">
+      <header class="import-header">
+        <div>
+          <h2 id="replacement-title">Substituir base de ECOs</h2>
+          <p id="replacement-subtitle">
+            Substitua os registros atuais da base pelos dados da aba CTRL GERAL da planilha selecionada.
+          </p>
+        </div>
+        <button class="import-close" type="button" aria-label="Fechar"
+                [disabled]="replacementBusy" (click)="closeReplacement()">×</button>
+      </header>
+      <div #replacementBody class="import-body">
+        <ng-container *ngIf="replacementResult as result; else replacementForm">
+          <div class="import-message import-message-success replacement-notice" role="status">
+            <strong>Base substituída com sucesso!</strong>
+            <p>A base anterior, com {{ replacementNumber.format(result.previous_rows) }} ECOs,
+              foi substituída pelos {{ replacementNumber.format(result.inserted_rows) }} registros válidos da planilha.</p>
+          </div>
+          <div class="import-summary">
+            <div class="import-summary-card"><span>Registros anteriores</span>
+              <strong>{{ replacementNumber.format(result.previous_rows) }}</strong></div>
+            <div class="import-summary-card"><span>Registros removidos</span>
+              <strong>{{ replacementNumber.format(result.removed_rows ?? result.previous_rows) }}</strong></div>
+            <div class="import-summary-card import-summary-new"><span>Registros inseridos</span>
+              <strong>{{ replacementNumber.format(result.inserted_rows) }}</strong></div>
+            <div class="import-summary-card" *ngIf="result.current_rows != null"><span>Total atual da base</span>
+              <strong>{{ replacementNumber.format(result.current_rows) }}</strong></div>
+            <div class="import-summary-card import-summary-warning"><span>Linhas com avisos da planilha</span>
+              <strong>{{ replacementNumber.format(result.warning_rows ?? replacementPreview!.warning_rows) }}</strong></div>
+          </div>
+        </ng-container>
+
+        <ng-template #replacementForm>
+          <div role="status" class="replacement-status">
+            <div *ngIf="replacementOperation === 'replacing'" class="import-message import-message-info replacement-notice">
+              <strong><span class="replacement-spinner" aria-hidden="true"></span> Substituindo base de ECOs...</strong>
+              <p>A substituição está em andamento. Aguarde a conclusão do processamento e não feche ou atualize esta página.</p>
+              <p>A operação é protegida por uma transação. Caso ocorra uma falha antes da confirmação da transação,
+                os registros anteriores serão preservados.</p>
+            </div>
+            <div *ngIf="replacementOperation === 'analyzing' || replacementOperation === 'paging'"
+                 class="import-message import-message-info">
+              <span class="replacement-spinner" aria-hidden="true"></span>
+              {{ replacementOperation === 'analyzing' ? 'Analisando a planilha...' : 'Carregando diagnósticos...' }}
+            </div>
+          </div>
+          <p *ngIf="replacementError" class="import-message import-message-error" role="alert">{{ replacementError }}</p>
+          <div [hidden]="replacementOperation === 'replacing'">
+            <p class="import-message import-message-warning">
+              <strong>Atenção:</strong> esta operação substituirá todos os ECOs existentes pelos registros da planilha selecionada.
+              Informações cadastradas manualmente ou pelo RPA que não estiverem na planilha serão perdidas.
+            </p>
+            <label class="import-file-box">
+              <span class="import-file-title">Selecionar planilha</span>
+              <input type="file" accept=".xlsx" [disabled]="replacementBusy" (change)="selectReplacementFile($event)">
+            </label>
+            <div *ngIf="replacementFile" class="import-selected-file">{{ replacementFile.name }}</div>
+            <button class="import-preview-button" type="button" [disabled]="!replacementFile || replacementBusy"
+                    (click)="previewReplacement()">
+              {{ replacementOperation === 'analyzing' ? 'Analisando planilha...' : 'Analisar planilha' }}
+            </button>
+          </div>
+
+          <ng-container *ngIf="replacementPreview as preview">
+            <h3 class="import-preview-title">Resultado da análise</h3>
+            <div class="import-summary">
+              <div class="import-summary-card"><span>Registros atuais</span>
+                <strong>{{ replacementNumber.format(preview.current_rows) }}</strong></div>
+              <div class="import-summary-card import-summary-new"><span>Registros válidos na nova base</span>
+                <strong>{{ replacementNumber.format(preview.new_rows) }}</strong></div>
+              <div class="import-summary-card import-summary-error"><span>Erros</span>
+                <strong>{{ replacementNumber.format(preview.error_rows) }}</strong></div>
+              <div class="import-summary-card import-summary-error"><span>Duplicidades</span>
+                <strong>{{ replacementNumber.format(preview.duplicate_rows) }}</strong></div>
+              <div class="import-summary-card import-summary-warning"><span>Avisos</span>
+                <strong>{{ replacementNumber.format(preview.warning_rows) }}</strong></div>
+            </div>
+
+            <ng-container *ngIf="replacementOperation !== 'replacing'">
+              <p *ngIf="preview.can_replace && preview.preview_token" class="import-message import-message-success" role="status">
+                Planilha validada com sucesso. Os avisos apresentados não impedem a substituição da base.
+              </p>
+              <p *ngIf="!preview.can_replace" class="import-message import-message-error" role="alert">
+                A substituição está bloqueada. Corrija os erros e as duplicidades e verifique se a planilha possui registros válidos.
+              </p>
+
+              <div *ngIf="preview.issue_pages">
+                <h3 class="import-preview-title" id="replacement-diagnostics">Diagnósticos</h3>
+                <div class="import-preview-controls">
+                  <label>
+                    Classificação nesta página
+                    <select [ngModel]="replacementFilter" (ngModelChange)="setReplacementFilter($event)" [disabled]="replacementBusy">
+                      <option>Todos</option>
+                      <option>Erro</option>
+                      <option>Duplicidade</option>
+                      <option>Aviso</option>
+                    </select>
+                  </label>
+                  <div role="status">
+                    {{ replacementNumber.format(visibleReplacementDiagnostics.length) }} de
+                    {{ replacementNumber.format(replacementDiagnostics.length) }} nesta página ·
+                    {{ replacementNumber.format(replacementDiagnosticTotal) }} no total (por linha e classificação)
+                  </div>
+                  <div *ngIf="preview.issue_pages > 1" class="import-preview-pagination">
+                    <button type="button" [disabled]="replacementBusy || replacementPage <= 1"
+                            (click)="goToReplacementPage(replacementPage - 1)">Anterior</button>
+                    <span>{{ replacementNumber.format(replacementPage) }} / {{ replacementNumber.format(preview.issue_pages) }}</span>
+                    <button type="button" [disabled]="replacementBusy || replacementPage >= preview.issue_pages"
+                            (click)="goToReplacementPage(replacementPage + 1)">Próxima</button>
+                  </div>
+                </div>
+                <div class="import-preview-table-wrapper" tabindex="0" role="region" aria-labelledby="replacement-diagnostics">
+                  <table class="import-preview-table">
+                    <thead>
+                      <tr><th scope="col">Linha do Excel</th><th scope="col">Classificação</th><th scope="col">Descrição</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr *ngFor="let issue of visibleReplacementDiagnostics">
+                        <td>{{ replacementNumber.format(issue.excelRow) }}</td>
+                        <td><span class="import-action" [class.import-action-error]="issue.kind !== 'Aviso'"
+                                  [class.import-action-warning]="issue.kind === 'Aviso'">{{ issue.kind }}</span></td>
+                        <td><div *ngFor="let message of issue.messages">{{ message }}</div></td>
+                      </tr>
+                      <tr *ngIf="!visibleReplacementDiagnostics.length">
+                        <td colspan="3">Nenhum diagnóstico desta classificação nesta página.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </ng-container>
+
+            <section *ngIf="preview.can_replace" class="replacement-administration" aria-labelledby="replacement-administration-title">
+              <h3 class="import-preview-title" id="replacement-administration-title">Confirmação administrativa</h3>
+              <p>Antes de continuar, certifique-se de que foi realizado um backup atualizado da base de dados.
+                Essa declaração não verifica automaticamente a existência ou a integridade do backup.</p>
+              <label class="replacement-backup">
+                <input class="row-checkbox" type="checkbox" [disabled]="replacementBusy || !preview.preview_token"
+                       [(ngModel)]="replacementBackup">
+                Confirmo que o backup da base de dados foi realizado.
+              </label>
+              <label class="replacement-confirmation">
+                Digite SUBSTITUIR para confirmar.
+                <input class="input" type="text" autocomplete="off" spellcheck="false"
+                       [disabled]="replacementBusy || !preview.preview_token" [(ngModel)]="replacementConfirmation">
+              </label>
+            </section>
+          </ng-container>
+        </ng-template>
+      </div>
+      <footer class="import-footer">
+        <button class="details-cancel-button" type="button" [disabled]="replacementBusy" (click)="closeReplacement()">
+          {{ replacementResult ? 'Fechar' : 'Cancelar' }}
+        </button>
+        <button *ngIf="!replacementResult" class="details-save-button" type="button"
+                [disabled]="!canConfirmReplacement" (click)="confirmReplacement(replacementBody)">
+          {{ replacementOperation === 'replacing' ? 'Substituindo base...' : 'Confirmar substituição' }}
+        </button>
+      </footer>
+    </section>
+  </div>
 
   <div
     *ngIf="importModalOpen"

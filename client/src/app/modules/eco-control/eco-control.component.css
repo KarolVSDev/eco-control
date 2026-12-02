@@ -2703,6 +2703,127 @@ tr.row-selected
   background: #191919;
 }
 
+.replacement-modal {
+  max-height: min(90dvh, calc(100dvh - 48px));
+  overflow-wrap: anywhere;
+}
+
+.replacement-modal .import-header,
+.replacement-modal .import-footer {
+  flex-shrink: 0;
+}
+
+.replacement-modal .import-footer {
+  flex-wrap: wrap;
+}
+
+.replacement-modal :focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
+.replacement-modal :disabled {
+  cursor: not-allowed;
+}
+
+.replacement-modal .import-file-box {
+  flex-wrap: wrap;
+}
+
+.replacement-modal .import-summary {
+  grid-template-columns: repeat(auto-fit, minmax(min(125px, 100%), 1fr));
+}
+
+.replacement-modal .import-preview-table-wrapper {
+  max-height: min(330px, 32dvh);
+}
+
+.replacement-modal .import-preview-pagination {
+  align-items: center;
+}
+
+.import-message-warning,
+.import-action-warning {
+  background: rgba(245, 158, 11, 0.1);
+  color: #facc15;
+}
+
+.import-message-warning {
+  border: 1px solid rgba(245, 158, 11, 0.35);
+}
+
+.replacement-modal .import-message {
+  margin-top: 0;
+}
+
+.replacement-notice p {
+  margin: 6px 0 0;
+}
+
+.replacement-administration {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel2);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.replacement-administration h3,
+.replacement-administration p {
+  margin: 0;
+}
+
+.replacement-backup {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.replacement-backup input {
+  flex: 0 0 auto;
+}
+
+.replacement-confirmation {
+  display: grid;
+  gap: 6px;
+  width: min(100%, 320px);
+}
+
+.replacement-confirmation input {
+  min-width: 0;
+}
+
+.replacement-confirmation input:disabled,
+.replacement-backup input:disabled {
+  opacity: 0.55;
+}
+
+.replacement-spinner {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-inline-end: 4px;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  vertical-align: -0.15em;
+  animation: replacement-spin 0.8s linear infinite;
+}
+
+@keyframes replacement-spin {
+  to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .replacement-spinner {
+    animation: none;
+  }
+}
+
 
 @media (max-width: 760px) {
   .import-summary {
@@ -2718,6 +2839,17 @@ tr.row-selected
     height: 100vh;
     max-height: none;
     border-radius: 0;
+  }
+
+  .replacement-modal {
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+
+  .replacement-modal .import-header,
+  .replacement-modal .import-body,
+  .replacement-modal .import-footer {
+    padding: 12px 14px;
   }
 }
 

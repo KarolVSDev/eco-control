@@ -2637,6 +2637,9 @@ class EcoImportService:
         _include_all_rows=False,
         classification="PRIORITIZED",
         page=1,
+        *,
+        new_base=False,
+        settings_maps=None,
     ):
         """
         Analisa a planilha sem alterar o banco.
@@ -2820,7 +2823,7 @@ class EcoImportService:
                 obu_map,
                 owner_map,
             ) = (
-                self._settings_maps()
+                self._settings_maps() if settings_maps is None else settings_maps
             )
 
 
@@ -2943,7 +2946,7 @@ class EcoImportService:
             # REGISTROS EXISTENTES NO BANCO
             # -------------------------------------------------
 
-            existing_by_eco = (
+            existing_by_eco = {} if new_base else (
                 self._existing_rows_by_eco(
                     [
                         row.get(
@@ -2955,7 +2958,7 @@ class EcoImportService:
                 )
             )
 
-            existing_by_item = (
+            existing_by_item = {} if new_base else (
                 self._existing_rows_by_item(
                     [
                         row.get(
@@ -2993,6 +2996,9 @@ class EcoImportService:
                         row["errors"].append(
                             "ITEM ausente ou inválido na planilha."
                         )
+
+                elif new_base and source_item > 2147483647:
+                    row["errors"].append("ITEM excede o limite de 2147483647.")
 
                 elif source_item in seen_items:
                     row["errors"].append(
