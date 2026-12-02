@@ -1913,15 +1913,7 @@
 
             Corrija as linhas abaixo na planilha antes de tentar importar.
 
-            <ng-container
-              *ngIf="importPreview.preview_truncated"
-            >
-              <br>
 
-              Mostrando os primeiros
-              {{ importPreview.preview_rows_count }}
-              erros encontrados.
-            </ng-container>
           </div>
 
           <div
@@ -1931,21 +1923,66 @@
             {{ getImportConflictMessage() }}
           </div>
 
+          <div class="import-preview-controls">
+            <label>
+              Classificação
+              <select
+                [value]="importPreviewClassification"
+                [disabled]="previewingImport"
+                (change)="onImportPreviewClassificationChange($any($event.target).value)"
+              >
+                <option value="PRIORITIZED">
+                  Priorizar conflitos e erros
+                </option>
+                <option value="ALL">Todas as classificações</option>
+                <option value="CONFLICT">Somente conflitos</option>
+                <option value="ERROR">Somente erros</option>
+                <option value="NEW">Somente novas</option>
+                <option value="UPDATE">Somente atualizações</option>
+                <option value="DUPLICATE">Somente duplicadas</option>
+              </select>
+            </label>
+
+            <div class="import-preview-page-info">
+              <ng-container *ngIf="importPreview.preview_truncated; else completePreview">
+                Amostra paginada: {{ importPreview.preview_rows_count }} de
+                {{ importPreview.preview_rows_total }} registros nesta classificação.
+                Página {{ importPreview.preview_page }} de
+                {{ importPreview.preview_pages_total }}.
+              </ng-container>
+              <ng-template #completePreview>
+                {{ importPreview.preview_rows_count }} de
+                {{ importPreview.preview_rows_total }} registros nesta classificação.
+              </ng-template>
+            </div>
+
+            <div
+              *ngIf="importPreview.preview_pages_total > 1"
+              class="import-preview-pagination"
+            >
+              <button
+                type="button"
+                [disabled]="previewingImport || importPreview.preview_page <= 1"
+                (click)="changeImportPreviewPage(importPreview.preview_page - 1)"
+              >Anterior</button>
+              <button
+                type="button"
+                [disabled]="previewingImport || !importPreview.preview_has_more"
+                (click)="changeImportPreviewPage(importPreview.preview_page + 1)"
+              >Próxima</button>
+            </div>
+          </div>
+
           <div class="import-preview-table-wrapper">
             <table class="import-preview-table">
               <thead>
                 <tr>
                   <th>Linha</th>
                   <th>ITEM</th>
+                  <th>OBU</th>
                   <th>ECO</th>
                   <th>Ação</th>
-                  <th>
-                    {{
-                      importPreview.error_rows > 0
-                        ? 'Erro encontrado'
-                        : 'Avisos / erros'
-                    }}
-                  </th>
+                  <th>Motivo / avisos</th>
                 </tr>
               </thead>
 
@@ -1953,6 +1990,7 @@
                 <tr *ngFor="let row of importPreview.rows">
                   <td>{{ row.excel_row }}</td>
                   <td>{{ row.source_item ?? '-' }}</td>
+                  <td>{{ row.data['obu'] || '-' }}</td>
                   <td>{{ row.eco || '-' }}</td>
                   <td>
                     <span
@@ -1966,6 +2004,23 @@
                     </span>
                   </td>
                   <td>
+                    <div
+                      *ngIf="row.action === 'CONFLICT' && row.existing"
+                      class="import-existing-record"
+                    >
+                      Existente: ITEM {{ row.existing.item ?? '-' }},
+                      ECO {{ row.existing.eco || '-' }},
+                      OBU {{ row.existing.obu || '-' }}
+                      <span *ngIf="row.existing.product">
+                        · {{ row.existing.product }}
+                      </span>
+                      <span *ngIf="row.existing.owner">
+                        · {{ row.existing.owner }}
+                      </span>
+                      <span *ngIf="row.existing.status">
+                        · {{ row.existing.status }}
+                      </span>
+                    </div>
                     <div
                       *ngFor="let warning of row.warnings"
                       class="import-warning-text"

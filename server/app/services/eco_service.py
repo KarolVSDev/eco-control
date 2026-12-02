@@ -5,7 +5,10 @@ from datetime import (
 
 from fastapi import HTTPException
 from sqlalchemy import (
+    delete,
+    func,
     select,
+    text,
 )
 
 from app.models.entities import (
@@ -1561,6 +1564,82 @@ class EcoService:
 
         return {
             "deleted_rows": len(ecos),
+        }
+
+
+    def delete_all(
+        self,
+        confirmation,
+    ):
+        if self.user.role != "admin":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Somente administradores podem limpar "
+                    "a base completa de ECOs."
+                ),
+            )
+
+        if confirmation != "EXCLUIR":
+            raise HTTPException(
+                status_code=422,
+                detail="Confirmação inválida. Digite EXCLUIR para continuar.",
+            )
+
+        try:
+            dialect_name = self.db.get_bind().dialect.name
+            if dialect_name == "postgresql":
+                self.db.execute(
+                    text(
+                        # Also block reads while clearing. RPA, manual edits,
+                        # and Excel import can read an ECO before their write;
+                        # letting those reads pass could leave stale updates or
+                        # deadlocks against this transaction's DELETE.
+                        "LOCK TABLE ecos IN ACCESS EXCLUSIVE MODE"
+                    )
+                )
+            elif dialect_name == "sqlite":
+                # Isolated SQLite tests use an immediate write transaction
+                # to exercise the same serialization guarantee.
+                self.db.execute(text("BEGIN IMMEDIATE"))
+            else:
+                raise RuntimeError(
+                    "Limpeza completa exige PostgreSQL ou SQLite com "
+                    "bloqueio transacional de escrita."
+                )
+
+            deleted_count = (
+                self.db.scalar(
+                    select(func.count()).select_from(Eco)
+                )
+                or 0
+            )
+            self.db.execute(
+                delete(Eco).execution_options(
+                    synchronize_session=False
+                )
+            )
+            self.history.add(
+                EcoHistory(
+                    eco_id=None,
+                    eco_code=None,
+                    item=None,
+                    field_key="bulk_delete_all",
+                    field_label="LIMPEZA COMPLETA DA BASE DE ECOS",
+                    old_value=str(deleted_count),
+                    new_value=None,
+                    user_email=getattr(self.user, "email", None),
+                    user_name=getattr(self.user, "full_name", None),
+                    action="deleted",
+                )
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+
+        return {
+            "deleted_rows": deleted_count,
         }
 
 

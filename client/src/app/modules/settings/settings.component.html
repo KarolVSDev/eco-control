@@ -732,6 +732,94 @@
     <!-- IMPORTAÇÃO DE OWNERS -->
     <!-- ================================================= -->
 
+    <section
+      *ngIf="auth.isAdmin"
+      class="settings-card data-management-card"
+      aria-labelledby="data-management-title"
+    >
+      <div class="settings-card-header">
+        <h2 id="data-management-title">Gerenciamento de dados</h2>
+      </div>
+
+      <div class="data-management-count">
+        <span>Quantidade atual de ECOs</span>
+        <strong *ngIf="!ecoCountLoading && ecoCount !== null">
+          {{ ecoCount }}
+        </strong>
+        <span *ngIf="ecoCountLoading">Consultando...</span>
+        <span *ngIf="ecoCountError" class="data-management-error">
+          {{ ecoCountError }}
+        </span>
+        <button
+          *ngIf="ecoCountError"
+          class="owner-import-button"
+          type="button"
+          [disabled]="ecoCountLoading"
+          (click)="loadEcoCount()"
+        >
+          Tentar novamente
+        </button>
+      </div>
+
+      <p class="data-management-warning">
+        Esta ação apagará todos os registros cadastrados manualmente,
+        importados pelo Excel ou recebidos pelo RPA. O histórico de auditoria,
+        os usuários, as permissões e as configurações serão preservados.
+        Faça e confira um backup antes de utilizar em produção.
+      </p>
+
+      <div *ngIf="clearEcosSuccess" class="data-management-success" role="status">
+        {{ clearEcosSuccess }}
+      </div>
+      <div *ngIf="clearEcosError" class="data-management-error" role="alert">
+        {{ clearEcosError }}
+      </div>
+
+      <button
+        class="data-management-clear-button"
+        type="button"
+        [disabled]="clearingEcos || ecoCount === null || ecoCountLoading || clearEcosConfirmationOpen"
+        (click)="openClearEcosConfirmation()"
+      >
+        Limpar base de ECOs
+      </button>
+
+      <div
+        *ngIf="clearEcosConfirmationOpen"
+        class="data-management-confirmation"
+      >
+        <label for="clear-ecos-confirmation">
+          Para confirmar, digite <strong>EXCLUIR</strong> exatamente como está escrito.
+        </label>
+        <input
+          id="clear-ecos-confirmation"
+          class="settings-input"
+          type="text"
+          autocomplete="off"
+          [disabled]="clearingEcos"
+          [(ngModel)]="clearEcosConfirmation"
+        >
+        <div class="data-management-actions">
+          <button
+            class="owner-import-cancel"
+            type="button"
+            [disabled]="clearingEcos"
+            (click)="cancelClearEcosConfirmation()"
+          >
+            Cancelar
+          </button>
+          <button
+            class="data-management-clear-button"
+            type="button"
+            [disabled]="!canConfirmClearEcos"
+            (click)="clearAllEcos()"
+          >
+            {{ clearingEcos ? 'Limpando...' : 'Confirmar limpeza' }}
+          </button>
+        </div>
+      </div>
+    </section>
+
     <div
       *ngIf="ownerImportModalOpen"
       class="owner-import-overlay"

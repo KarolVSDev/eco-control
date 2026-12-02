@@ -80,10 +80,19 @@ export class ApiService {
   post<T>(
     path: string,
     body: unknown,
+    params: Record<string, string | number | undefined> = {},
   ) {
+    let httpParams = new HttpParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== '') {
+        httpParams = httpParams.set(key, String(value));
+      }
+    });
+
     return this.http.post<T>(
       `${environment.apiUrl}${path}`,
       body,
+      { params: httpParams },
     );
   }
 
@@ -109,9 +118,11 @@ export class ApiService {
 
   delete<T = unknown>(
     path: string,
+    body?: unknown,
   ) {
     return this.http.delete<T>(
       `${environment.apiUrl}${path}`,
+      body === undefined ? {} : { body },
     );
   }
 }

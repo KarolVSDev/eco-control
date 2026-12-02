@@ -32,6 +32,47 @@ import {
 } from './eco-fields';
 
 
+interface EcoImportPreviewRow {
+  excel_row: number;
+  source_item: number | null;
+  eco: string | null;
+  action: 'NEW' | 'UPDATE' | 'DUPLICATE' | 'ERROR' | 'CONFLICT';
+  data: Record<string, unknown>;
+  warnings: string[];
+  errors: string[];
+  existing?: {
+    id?: string;
+    item?: number;
+    eco?: string | null;
+    obu?: string | null;
+    product?: string | null;
+    owner?: string | null;
+    status?: string | null;
+  } | null;
+}
+
+interface EcoImportPreview {
+  total_rows: number;
+  new_rows: number;
+  update_rows: number;
+  duplicate_rows: number;
+  warning_rows: number;
+  conflict_rows: number;
+  error_rows: number;
+  can_import: boolean;
+  preview_limit: number;
+  preview_mode: 'ALL' | 'ERRORS' | 'PRIORITIZED' | 'FILTERED';
+  preview_filter: string;
+  preview_page: number;
+  preview_pages_total: number;
+  preview_has_more: boolean;
+  preview_rows_total: number;
+  preview_rows_count: number;
+  preview_truncated: boolean;
+  rows: EcoImportPreviewRow[];
+}
+
+
 @Component({
   templateUrl: './eco-control.component.html',
   styleUrls: ['./eco-control.component.css'],
@@ -109,7 +150,9 @@ export class EcoControlComponent
 
   importFile: File | null = null;
 
-  importPreview: any = null;
+  importPreview: EcoImportPreview | null = null;
+
+  importPreviewClassification = 'PRIORITIZED';
 
   importResult: any = null;
 
@@ -2265,40 +2308,68 @@ export class EcoControlComponent
 
 
   previewImport(): void {
-
     if (
       !this.importFile
-      ||
-      this.previewingImport
-      ||
-      !this.permissions.canBulkEdit
+      || this.previewingImport
+      || !this.permissions.canBulkEdit
+    ) {
+      return;
+    }
+
+    this.importPreviewClassification = 'PRIORITIZED';
+    this.loadImportPreview('PRIORITIZED', 1);
+  }
+
+
+  onImportPreviewClassificationChange(value: string): void {
+    this.importPreviewClassification = value;
+    this.loadImportPreview(value, 1);
+  }
+
+
+  changeImportPreviewPage(page: number): void {
+    if (
+      !this.importPreview
+      || page < 1
+      || page > this.importPreview.preview_pages_total
+      || page === this.importPreview.preview_page
+    ) {
+      return;
+    }
+    this.loadImportPreview(this.importPreviewClassification, page);
+  }
+
+
+  private loadImportPreview(classification: string, page: number): void {
+    if (
+      !this.importFile
+      || this.previewingImport
+      || !this.permissions.canBulkEdit
     ) {
       return;
     }
 
     const formData = new FormData();
     formData.append('file', this.importFile);
-
     this.previewingImport = true;
     this.importError = '';
     this.importSuccess = '';
 
     this.api
-      .post<any>(
+      .post<EcoImportPreview>(
         '/ecos/import/preview',
         formData,
+        { classification, page },
       )
       .pipe(takeUntil(this.destroyed$))
       .subscribe({
         next: response => {
           this.importPreview = response;
+          this.importPreviewClassification = response.preview_filter;
           this.previewingImport = false;
         },
         error: error => {
-          console.error(
-            'Erro ao analisar planilha:',
-            error,
-          );
+          console.error('Erro ao analisar planilha:', error);
           this.importError = this.importErrorMessage(
             error,
             'Não foi possível analisar a planilha.',
@@ -2307,7 +2378,6 @@ export class EcoControlComponent
         },
       });
   }
-
 
   confirmImport(): void {
 

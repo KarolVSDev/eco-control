@@ -2635,6 +2635,8 @@ class EcoImportService:
         file_bytes,
         filename,
         _include_all_rows=False,
+        classification="PRIORITIZED",
+        page=1,
     ):
         """
         Analisa a planilha sem alterar o banco.
@@ -2651,6 +2653,27 @@ class EcoImportService:
         """
 
         self._ensure_permission()
+
+        allowed_classifications = {
+            "PRIORITIZED",
+            "ALL",
+            "NEW",
+            "UPDATE",
+            "DUPLICATE",
+            "ERROR",
+            "CONFLICT",
+        }
+        classification = str(classification).upper()
+        if classification not in allowed_classifications:
+            raise HTTPException(
+                status_code=422,
+                detail="Classificação inválida para a prévia.",
+            )
+        if not isinstance(page, int) or isinstance(page, bool) or page < 1:
+            raise HTTPException(
+                status_code=422,
+                detail="A página da prévia deve ser maior ou igual a 1.",
+            )
 
 
         # -----------------------------------------------------
@@ -2915,7 +2938,7 @@ class EcoImportService:
                 )
 
 
-                        
+
             # -------------------------------------------------
             # REGISTROS EXISTENTES NO BANCO
             # -------------------------------------------------
@@ -3123,14 +3146,38 @@ class EcoImportService:
                 ] = action
 
 
+                diagnostic_record = (
+                    item_record
+                    if action == "CONFLICT" and item_record is not None
+                    else matching_record
+                )
                 row[
                     "existing"
                 ] = (
                     {
-                        "id": str(matching_record.id),
-                        "item": matching_record.item,
+                        "id": str(getattr(diagnostic_record, "id", "")),
+                        "item": getattr(diagnostic_record, "item", None),
+                        **(
+                            {
+                                "eco": getattr(diagnostic_record, "eco", None),
+                                "obu": getattr(diagnostic_record, "obu", None),
+                                "product": getattr(
+                                    diagnostic_record,
+                                    "product",
+                                    None,
+                                ),
+                                "owner": getattr(diagnostic_record, "owner", None),
+                                "status": getattr(
+                                    diagnostic_record,
+                                    "status",
+                                    None,
+                                ),
+                            }
+                            if action == "CONFLICT"
+                            else {}
+                        ),
                     }
-                    if matching_record
+                    if diagnostic_record
                     else None
                 )
 
@@ -3231,26 +3278,76 @@ class EcoImportService:
                 preview_rows = parsed_rows
                 preview_mode = "ALL"
                 preview_rows_total = total
+                preview_filter = "ALL"
+                preview_page = 1
             else:
-                if error_rows > 0:
+                preview_page = page
+                preview_filter = classification
+                if classification == "PRIORITIZED":
                     rows_with_error = [
                         row
                         for row in parsed_rows
                         if row["action"] == "ERROR"
                     ]
-                    preview_rows = rows_with_error[
-                        :
-                        self.MAX_PREVIEW_ROWS
+                    rows_with_conflict = [
+                        row
+                        for row in parsed_rows
+                        if row["action"] == "CONFLICT"
                     ]
-                    preview_mode = "ERRORS"
-                    preview_rows_total = len(rows_with_error)
+                    if rows_with_error or rows_with_conflict:
+                        # Interleave blockers so both types appear even when
+                        # the first response reaches its 1000 row limit.
+                        prioritized_blockers = []
+                        max_blocker_count = max(
+                            len(rows_with_error),
+                            len(rows_with_conflict),
+                        )
+                        for index in range(max_blocker_count):
+                            if index < len(rows_with_error):
+                                prioritized_blockers.append(rows_with_error[index])
+                            if index < len(rows_with_conflict):
+                                prioritized_blockers.append(rows_with_conflict[index])
+                        if rows_with_error and not rows_with_conflict:
+                            preview_mode = "ERRORS"
+                            selected_rows = rows_with_error
+                        else:
+                            blocker_ids = {id(row) for row in prioritized_blockers}
+                            other_rows = [
+                                row
+                                for row in parsed_rows
+                                if id(row) not in blocker_ids
+                            ]
+                            selected_rows = prioritized_blockers + other_rows
+                            preview_mode = "PRIORITIZED"
+                    else:
+                        selected_rows = parsed_rows
+                        preview_mode = "ALL"
                 else:
-                    preview_rows = parsed_rows[
-                        :
-                        self.MAX_PREVIEW_ROWS
-                    ]
-                    preview_mode = "ALL"
-                    preview_rows_total = total
+                    if classification == "ALL":
+                        selected_rows = parsed_rows
+                        preview_mode = "ALL"
+                    else:
+                        selected_rows = [
+                            row
+                            for row in parsed_rows
+                            if row["action"] == classification
+                        ]
+                        preview_mode = "FILTERED"
+
+                preview_rows_total = len(selected_rows)
+                start = (page - 1) * self.MAX_PREVIEW_ROWS
+                preview_rows = selected_rows[
+                    start:start + self.MAX_PREVIEW_ROWS
+                ]
+
+            preview_pages_total = (
+                1
+                if _include_all_rows
+                else (
+                    (preview_rows_total + self.MAX_PREVIEW_ROWS - 1)
+                    // self.MAX_PREVIEW_ROWS
+                )
+            )
 
 
             return {
@@ -3306,6 +3403,21 @@ class EcoImportService:
                 "preview_mode":
                     preview_mode,
 
+                "preview_filter":
+                    preview_filter,
+
+                "preview_page":
+                    preview_page,
+
+                "preview_pages_total":
+                    preview_pages_total,
+
+                "preview_has_more":
+                    (
+                        not _include_all_rows
+                        and preview_page < preview_pages_total
+                    ),
+
                 "preview_rows_total":
                     preview_rows_total,
 
@@ -3313,11 +3425,7 @@ class EcoImportService:
                     len(preview_rows),
 
                 "preview_truncated":
-                    (
-                        preview_rows_total
-                        >
-                        self.MAX_PREVIEW_ROWS
-                    ),
+                    len(preview_rows) < preview_rows_total,
 
                 "ignored_calculated_columns": [
                     "GAP",
@@ -3383,17 +3491,34 @@ class EcoImportService:
             preview["error_rows"] > 0
             or preview.get("conflict_rows", 0) > 0
         ):
+            error_count = preview["error_rows"]
+            conflict_count = preview.get("conflict_rows", 0)
+            error_label = "erro" if error_count == 1 else "erros"
+            conflict_label = "conflito" if conflict_count == 1 else "conflitos"
+            if error_count and conflict_count:
+                message = (
+                    "A importação foi cancelada porque existem "
+                    f"{error_count} {error_label} e "
+                    f"{conflict_count} {conflict_label}."
+                )
+            elif conflict_count:
+                message = (
+                    "A importação foi cancelada porque existem "
+                    f"{conflict_count} {conflict_label}."
+                )
+            else:
+                message = (
+                    "A importação foi cancelada porque existem "
+                    f"{error_count} {error_label}."
+                )
             raise HTTPException(
                 status_code=422,
                 detail={
-                    "message": (
-                        "A importação foi cancelada "
-                        "porque existem linhas com erro."
-                    ),
-                    "error_rows": preview["error_rows"],
+                    "message": message,
+                    "error_rows": error_count,
+                    "conflict_rows": conflict_count,
                 },
             )
-
         new_rows = [
             row
             for row in preview["rows"]

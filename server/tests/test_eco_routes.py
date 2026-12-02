@@ -70,12 +70,87 @@ def test_import_route_delegates_xlsx_to_service(monkeypatch):
     }
 
 
-def test_bulk_delete_route_is_not_registered():
-    response = TestClient(app).delete(
-        "/api/v1/ecos/bulk/all"
-    )
+def test_preview_route_passes_classification_and_page(monkeypatch):
+    overrides_before = app.dependency_overrides.copy()
+    database = object()
+    app.dependency_overrides[get_db] = lambda: database
+    app.dependency_overrides[current_user] = lambda: object()
+    captured = {}
+    preview_response = {
+        "file_name": "controle.xlsx",
+        "sheet": "CTRL GERAL",
+        "header_row": 7,
+        "total_rows": 1001,
+        "valid_rows": 1001,
+        "new_rows": 0,
+        "update_rows": 0,
+        "conflict_rows": 1,
+        "duplicate_rows": 0,
+        "error_rows": 0,
+        "warning_rows": 0,
+        "can_import": False,
+        "preview_limit": 1000,
+        "preview_mode": "FILTERED",
+        "preview_filter": "CONFLICT",
+        "preview_page": 2,
+        "preview_pages_total": 2,
+        "preview_has_more": False,
+        "preview_rows_total": 1001,
+        "preview_rows_count": 1,
+        "preview_truncated": True,
+        "rows": [{
+            "excel_row": 1008,
+            "source_item": 1001,
+            "eco": "ECO-1001",
+            "action": "CONFLICT",
+            "data": {"obu": "NW1"},
+            "errors": ["Conflito de teste"],
+            "warnings": [],
+            "existing": {
+                "id": "existing-1001",
+                "item": 1001,
+                "eco": "ECO-OLD",
+                "obu": "NW1",
+            },
+        }],
+    }
 
-    assert response.status_code == 404
+    def fake_preview(service, content, filename, **kwargs):
+        captured.update({
+            "db": service.db,
+            "content": content,
+            "filename": filename,
+            **kwargs,
+        })
+        return preview_response
+
+    monkeypatch.setattr(EcoImportService, "preview", fake_preview)
+
+    try:
+        response = TestClient(app).post(
+            "/api/v1/ecos/import/preview",
+            params={"classification": "CONFLICT", "page": 2},
+            files={
+                "file": (
+                    "controle.xlsx",
+                    b"xlsx-content",
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                )
+            },
+        )
+    finally:
+        app.dependency_overrides = overrides_before
+
+    assert response.status_code == 200
+    assert captured == {
+        "db": database,
+        "content": b"xlsx-content",
+        "filename": "controle.xlsx",
+        "classification": "CONFLICT",
+        "page": 2,
+    }
+    assert response.json()["preview_rows_total"] == 1001
+    assert response.json()["rows"][0]["existing"]["eco"] == "ECO-OLD"
 
 
 def test_selected_delete_route_delegates_to_service(monkeypatch):

@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -124,6 +124,14 @@ class EcoBulkDelete(BaseModel):
         min_length=1,
         max_length=500,
     )
+
+
+class EcoDeleteAllRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid"
+    )
+
+    confirmation: Literal["EXCLUIR"]
 
 
 class EcoOut(EcoBase):
