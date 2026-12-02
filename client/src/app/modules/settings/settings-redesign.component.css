@@ -46,6 +46,97 @@
   box-shadow: 0 0 25px -8px rgba(225, 29, 72, 0.1);
 }
 
+.settings-page .data-management-card {
+  margin-top: 20px;
+}
+
+.settings-page .data-management-count {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+  color: #b2b6c1;
+  font-size: 12px;
+}
+
+.settings-page .data-management-count strong {
+  color: #fff;
+  font-size: 16px;
+}
+
+.settings-page .data-management-warning {
+  margin: 0 0 14px;
+  padding: 12px;
+  border: 1px solid rgba(225, 29, 72, 0.36);
+  border-radius: 6px;
+  background: rgba(136, 19, 55, 0.15);
+  color: #fda4af;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.settings-page .data-management-clear-button {
+  min-height: 38px;
+  padding: 0 14px;
+  border: 1px solid #be123c;
+  border-radius: 6px;
+  background: #be123c;
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.settings-page .data-management-clear-button:hover:not(:disabled) {
+  border-color: #e11d48;
+  background: #e11d48;
+}
+
+.settings-page .data-management-clear-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.settings-page .data-management-confirmation {
+  display: grid;
+  gap: 10px;
+  max-width: 520px;
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid #3b2630;
+  border-radius: 6px;
+  background: #141018;
+  color: #c6c8d0;
+  font-size: 12px;
+}
+
+.settings-page .data-management-confirmation strong {
+  color: #fda4af;
+  letter-spacing: 0.08em;
+}
+
+.settings-page .data-management-confirmation input {
+  max-width: 300px;
+}
+
+.settings-page .data-management-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.settings-page .data-management-error {
+  color: #fb7185;
+  font-size: 12px;
+}
+
+.settings-page .data-management-success {
+  margin: 0 0 12px;
+  color: #4ade80;
+  font-size: 12px;
+}
+
 .settings-page .obu-card {
   margin-top: 20px;
 }

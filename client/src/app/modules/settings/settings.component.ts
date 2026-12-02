@@ -1,11 +1,15 @@
 import {
   Component,
   OnInit,
+  inject,
 } from '@angular/core';
 
 import {
   ApiService,
 } from '../../core/services/api.service';
+import {
+  AuthService,
+} from '../../core/services/auth.service';
 
 
 interface ObuAuMapping {
@@ -201,6 +205,24 @@ export class SettingsComponent
 
   newManager = '';
 
+  readonly auth = inject(AuthService);
+
+  ecoCount: number | null = null;
+
+  ecoCountLoading = false;
+
+  ecoCountError = '';
+
+  clearEcosConfirmationOpen = false;
+
+  clearEcosConfirmation = '';
+
+  clearingEcos = false;
+
+  clearEcosError = '';
+
+  clearEcosSuccess = '';
+
 
   constructor(
     private api: ApiService,
@@ -255,6 +277,118 @@ export class SettingsComponent
 
 
           this.loading = false;
+        },
+      });
+
+    if (this.auth.isAdmin) {
+      this.loadEcoCount();
+    }
+  }
+
+
+  loadEcoCount(): void {
+    if (!this.auth.isAdmin) {
+      return;
+    }
+
+    this.ecoCountLoading = true;
+    this.ecoCountError = '';
+    this.api
+      .get<{ total: number }>(
+        '/ecos',
+        { page_size: 1 },
+      )
+      .subscribe({
+        next: response => {
+          this.ecoCount = Number(response.total) || 0;
+          this.ecoCountLoading = false;
+        },
+        error: error => {
+          console.error('Erro ao consultar quantidade de ECOs:', error);
+          this.ecoCountError = (
+            'Não foi possível consultar a quantidade atual de ECOs.'
+          );
+          this.ecoCountLoading = false;
+        },
+      });
+  }
+
+
+  openClearEcosConfirmation(): void {
+    if (!this.auth.isAdmin || this.clearingEcos) {
+      return;
+    }
+    this.clearEcosConfirmationOpen = true;
+    this.clearEcosConfirmation = '';
+    this.clearEcosError = '';
+    this.clearEcosSuccess = '';
+  }
+
+
+  cancelClearEcosConfirmation(): void {
+    if (this.clearingEcos) {
+      return;
+    }
+    this.clearEcosConfirmationOpen = false;
+    this.clearEcosConfirmation = '';
+    this.clearEcosError = '';
+  }
+
+
+  get canConfirmClearEcos(): boolean {
+    return (
+      this.auth.isAdmin
+      && this.ecoCount !== null
+      && this.clearEcosConfirmation === 'EXCLUIR'
+      && !this.clearingEcos
+      && !this.ecoCountLoading
+    );
+  }
+
+
+  clearAllEcos(): void {
+    if (!this.canConfirmClearEcos) {
+      return;
+    }
+
+    this.clearingEcos = true;
+    this.clearEcosError = '';
+    this.clearEcosSuccess = '';
+    this.api
+      .delete<{ deleted_rows: number }>(
+        '/ecos/bulk/all',
+        { confirmation: this.clearEcosConfirmation },
+      )
+      .subscribe({
+        next: response => {
+          const deletedRows = Number(response.deleted_rows) || 0;
+          this.ecoCount = 0;
+          this.clearEcosSuccess = (
+            `Limpeza concluída: ${deletedRows} `
+            + `ECO${deletedRows === 1 ? '' : 's'} excluída${deletedRows === 1 ? '' : 's'}.`
+          );
+          this.clearEcosConfirmationOpen = false;
+          this.clearEcosConfirmation = '';
+          this.clearingEcos = false;
+        },
+        error: error => {
+          console.error('Erro ao limpar a base de ECOs:', error);
+          const detail = error?.error?.detail;
+          if (typeof detail === 'string') {
+            this.clearEcosError = detail;
+          } else if (error?.status === 401) {
+            this.clearEcosError = 'Sua sessão expirou. Entre novamente no sistema.';
+          } else if (error?.status === 403) {
+            this.clearEcosError = 'Somente administradores podem limpar a base de ECOs.';
+          } else if (error?.status === 422) {
+            this.clearEcosError = 'Digite EXCLUIR exatamente como indicado para confirmar.';
+          } else {
+            this.clearEcosError = (
+              'Não foi possível confirmar o resultado da limpeza. '
+              + 'Atualize a quantidade e consulte o histórico antes de tentar novamente.'
+            );
+          }
+          this.clearingEcos = false;
         },
       });
   }

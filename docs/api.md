@@ -514,6 +514,40 @@ O processo:
 
 ---
 
+## `DELETE /api/v1/ecos/bulk/all`
+
+Apaga todos os registros da tabela `ecos` em uma única transação. A rota é exclusiva para administradores autenticados.
+
+### Confirmação obrigatória
+
+```json
+{
+  "confirmation": "EXCLUIR"
+}
+```
+
+O backend exige o valor exato `EXCLUIR`; sem confirmação válida, retorna `422` e não altera os dados.
+
+### Resposta
+
+```json
+{
+  "deleted_rows": 42
+}
+```
+
+A operação obtém um bloqueio exclusivo de tabela em `ecos`: leituras e escritas concorrentes aguardam até o commit, incluindo transações que leem antes de atualizar. Isso serializa os fluxos de RPA, edição manual e importação Excel sem permitir atualizações obsoletas. A operação grava um evento `deleted` com `field_key=bulk_delete_all` no histórico e preserva o histórico existente. Usuários, permissões, configurações e tabelas auxiliares não são apagados. Uma falha durante o delete ou a gravação de auditoria provoca rollback.
+
+### Erros
+
+- `401 Unauthorized`: token inválido ou usuário inativo;
+- `403 Forbidden`: credenciais ausentes (comportamento atual do HTTPBearer) ou usuário autenticado sem perfil administrador;
+- `422 Unprocessable Entity`: confirmação ausente ou diferente de `EXCLUIR`;
+- `500 Internal Server Error`: falha no banco; a transação é revertida.
+
+Antes de usar em produção, siga o [procedimento de backup e recuperação da base de ECOs](runbook-limpeza-base-ecos.md). Não execute a operação antes de verificar um backup restaurável.
+
+---
 # 9. Preview da Importação XLSX
 
 ## `POST /api/v1/ecos/import/preview`
@@ -580,11 +614,26 @@ Uma linha pode possuir ação:
 
 ```text
 NEW
+UPDATE
 DUPLICATE
 ERROR
+CONFLICT
 ```
 
 Warnings podem existir sem impedir necessariamente a importação.
+
+### Filtros e paginação da prévia
+
+O endpoint aceita os parâmetros de consulta `classification` e `page`.
+
+- `classification=PRIORITIZED` (padrão): retorna erros e conflitos juntos quando houver bloqueios; sem bloqueios, retorna todas as linhas.
+- `classification=ALL`: retorna todas as linhas.
+- `classification=NEW|UPDATE|DUPLICATE|ERROR|CONFLICT`: filtra uma classificação.
+- `page`: página iniciada em 1. Cada resposta contém no máximo 1000 linhas.
+
+`preview_rows_total` informa a quantidade na seleção atual, `preview_rows_count` informa quantas linhas vieram nesta página e `preview_truncated` indica que a seleção não cabe nesta resposta. `preview_page`, `preview_pages_total` e `preview_has_more` permitem consultar as páginas restantes. A prévia padrão intercala erros e conflitos para que ambos apareçam quando coexistirem.
+
+Cada linha inclui `excel_row`, `source_item`, `eco`, `data.obu`, `action`, `errors` e `warnings`. Em conflitos, `existing` apresenta ITEM, ECO, OBU e os dados básicos do registro encontrado.
 
 ### Importante
 

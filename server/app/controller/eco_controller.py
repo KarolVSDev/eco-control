@@ -32,8 +32,10 @@ from app.config.database import get_db
 from app.schemas.eco import (
     EcoBulkDelete,
     EcoCreate,
+    EcoDeleteAllRequest,
     EcoUpdate,
 )
+from app.schemas.eco_import import EcoImportPreviewResponse
 
 from app.services.eco_service import (
     EcoService,
@@ -43,6 +45,7 @@ from app.services.eco_import_service import (
 )
 
 from app.utils.security import (
+    admin_user,
     current_user,
 )
 
@@ -1117,10 +1120,21 @@ def list_ecos(
 
 @router.post(
     "/import/preview",
+    response_model=EcoImportPreviewResponse,
 )
 async def preview_eco_import(
     file: UploadFile = File(
         ...
+    ),
+
+    classification: str = Query(
+        "PRIORITIZED",
+        pattern="^(PRIORITIZED|ALL|NEW|UPDATE|DUPLICATE|ERROR|CONFLICT)$",
+    ),
+
+    page: int = Query(
+        1,
+        ge=1,
     ),
 
     db: Session = Depends(
@@ -1249,6 +1263,8 @@ async def preview_eco_import(
     return service.preview(
         content,
         filename,
+        classification=classification,
+        page=page,
     )
 
 
@@ -1596,6 +1612,27 @@ def delete_selected_ecos(
 
     return service.delete_many(
         body.ids
+    )
+
+
+@router.delete(
+    "/bulk/all",
+)
+def delete_all_ecos(
+    body: EcoDeleteAllRequest,
+    db: Session = Depends(
+        get_db
+    ),
+    user=Depends(
+        admin_user
+    ),
+):
+    service = EcoService(
+        db,
+        user,
+    )
+    return service.delete_all(
+        body.confirmation
     )
 
 

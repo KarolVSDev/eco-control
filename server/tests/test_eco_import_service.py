@@ -1568,12 +1568,12 @@ def test_preview_mixed_new_update_and_conflict_blocks_import_with_row_details():
     assert result["conflict_rows"] == 1
     assert result["can_import"] is False
     assert [row["action"] for row in result["rows"]] == [
+        "CONFLICT",
         "UPDATE",
         "NEW",
-        "CONFLICT",
     ]
 
-    conflict = result["rows"][2]
+    conflict = result["rows"][0]
     assert conflict["excel_row"] == 10
     assert conflict["source_item"] == 303
     assert conflict["eco"] == "ECO-MIX-INFORMADA"
@@ -2139,6 +2139,152 @@ def test_preview_limits_to_errors_when_errors_exist():
     assert len(result["rows"]) == 1
     assert result["rows"][0]["action"] == "ERROR"
     assert result["rows"][0]["data"]["eco"] == "ECO-2"
+
+
+def _preview_rows_with_late_conflict(total_rows):
+    return [
+        {
+            "item": item,
+            "product": "AAA",
+            "obu": "NW1",
+            "owner": "owner.test",
+            "item_type": "MEC",
+            "eco_type": "REGULAR",
+            "status": "WORKING",
+            "eco": f"ECO-{item:04}",
+            "az_eco_register_date": date(2026, 1, 5),
+        }
+        for item in range(1, total_rows + 1)
+    ]
+
+
+def _existing_item_record(item, *, obu="NW1"):
+    return SimpleNamespace(
+        id=f"existing-{item}",
+        item=item,
+        eco="ECO-OLD",
+        obu=obu,
+        product="AAA",
+        owner="owner.test",
+        status="WORKING",
+    )
+
+
+def test_preview_prioritizes_conflict_after_first_1000_rows():
+    rows = _preview_rows_with_late_conflict(1001)
+    service = create_service(
+        existing={"ECO-OLD": [_existing_item_record(1001)]},
+    )
+
+    result = service.preview(create_workbook(rows=rows), "controle.xlsx")
+
+    assert result["total_rows"] == 1001
+    assert result["new_rows"] == 1000
+    assert result["conflict_rows"] == 1
+    assert result["error_rows"] == 0
+    assert result["preview_mode"] == "PRIORITIZED"
+    assert result["preview_rows_total"] == 1001
+    assert result["preview_rows_count"] == 1000
+    assert result["preview_truncated"] is True
+    assert result["rows"][0]["excel_row"] == 1008
+    assert result["rows"][0]["action"] == "CONFLICT"
+    assert result["rows"][0]["existing"] == {
+        "id": "existing-1001",
+        "item": 1001,
+        "eco": "ECO-OLD",
+        "obu": "NW1",
+        "product": "AAA",
+        "owner": "owner.test",
+        "status": "WORKING",
+    }
+
+
+def test_preview_paginates_more_than_1000_blockers_and_keeps_both_types():
+    rows = _preview_rows_with_late_conflict(1001)
+    for row in rows[:1000]:
+        row["obu"] = "NW9"
+    service = create_service(
+        existing={"ECO-OLD": [_existing_item_record(1001)]},
+    )
+    content = create_workbook(rows=rows)
+
+    first_page = service.preview(content, "controle.xlsx")
+    second_page = service.preview(
+        content,
+        "controle.xlsx",
+        classification="PRIORITIZED",
+        page=2,
+    )
+
+    assert first_page["error_rows"] == 1000
+    assert first_page["conflict_rows"] == 1
+    assert first_page["preview_mode"] == "PRIORITIZED"
+    assert first_page["preview_rows_total"] == 1001
+    assert first_page["preview_rows_count"] == 1000
+    assert first_page["preview_truncated"] is True
+    assert first_page["preview_pages_total"] == 2
+    assert first_page["preview_has_more"] is True
+    assert {row["action"] for row in first_page["rows"]} == {
+        "ERROR",
+        "CONFLICT",
+    }
+    assert sum(row["action"] == "CONFLICT" for row in first_page["rows"]) == 1
+    assert second_page["preview_page"] == 2
+    assert second_page["preview_rows_total"] == 1001
+    assert second_page["preview_rows_count"] == 1
+    assert second_page["preview_has_more"] is False
+    assert second_page["rows"][0]["action"] == "ERROR"
+
+    conflicts = service.preview(
+        content,
+        "controle.xlsx",
+        classification="CONFLICT",
+    )
+    assert conflicts["preview_mode"] == "FILTERED"
+    assert conflicts["preview_filter"] == "CONFLICT"
+    assert conflicts["preview_rows_total"] == 1
+    assert conflicts["rows"][0]["action"] == "CONFLICT"
+
+
+def test_import_file_uses_all_rows_and_returns_specific_conflict_422():
+    service = create_service()
+    preview_calls = []
+
+    def fake_preview(file_bytes, filename, _include_all_rows=False):
+        preview_calls.append(_include_all_rows)
+        return {
+            "error_rows": 0,
+            "conflict_rows": 1,
+            "rows": [],
+        }
+
+    service.preview = fake_preview
+
+    with pytest.raises(HTTPException) as exc:
+        service.import_file(b"xlsx", "controle.xlsx")
+
+    assert preview_calls == [True]
+    assert exc.value.status_code == 422
+    assert exc.value.detail["conflict_rows"] == 1
+    assert "1 conflito" in exc.value.detail["message"]
+
+
+def test_import_422_distinguishes_errors_and_conflicts():
+    service = create_service()
+    service.preview = lambda *args, **kwargs: {
+        "error_rows": 2,
+        "conflict_rows": 3,
+        "rows": [],
+    }
+
+    with pytest.raises(HTTPException) as exc:
+        service.import_file(b"xlsx", "controle.xlsx")
+
+    assert exc.value.status_code == 422
+    assert exc.value.detail["error_rows"] == 2
+    assert exc.value.detail["conflict_rows"] == 3
+    assert "2 erros" in exc.value.detail["message"]
+    assert "3 conflitos" in exc.value.detail["message"]
 
 
 # =========================================================
